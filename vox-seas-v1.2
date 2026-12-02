@@ -33880,7 +33880,7 @@ local VerifyRegistry = {
         CurrentIsland = { System = "Current Island", Status = "UNVERIFIED", Detail = "Awaiting Runtime Discovery" },
         QuestSystem = { System = "Quest System", Status = "UNVERIFIED", Detail = "Phase 4C / Discovery Required" },
         CombatRemotes = { System = "Combat Remotes", Status = "UNVERIFIED", Detail = "Local Tool/Click Only" },
-        CombatSkills = { System = "Combat Skills (KeyClick)", Status = Compat.Caps.keyclick and "VERIFIED" or "UNAVAILABLE", Detail = Compat.Caps.keyclick and "Executor keyclick (Z/X/C/V/F)" or "Executor keyclick missing" },
+        CombatSkills = { System = "Combat Skills (KeyClick)", Status = Compat.Caps.keyclick and "PARTIALLY VERIFIED" or "UNAVAILABLE", Detail = Compat.Caps.keyclick and "keyclick() API probed — live skill test pending" or "Executor keyclick missing" },
         BossTracking = { System = "Boss Tracking", Status = "PARTIALLY VERIFIED", Detail = "Workspace watch active" },
         StatAllocation = { System = "Stat Remotes", Status = "UNAVAILABLE", Detail = "Melee/Endurance/Sword/Gun/Fruit remote unverified" },
         FruitTracking = { System = "Fruit Tracking", Status = "PARTIALLY VERIFIED", Detail = "Heuristic Workspace Watch" },
@@ -33888,7 +33888,7 @@ local VerifyRegistry = {
         ChestTracking = { System = "Chest Tracking", Status = "PARTIALLY VERIFIED", Detail = "Heuristic Workspace Watch" },
         DropTracking = { System = "Drops & Materials", Status = "PARTIALLY VERIFIED", Detail = "Heuristic Workspace Drop Watch" },
         PlayerProfile = { System = "Player Profile", Status = "PARTIALLY VERIFIED", Detail = "Read-only Backpack/Stats scan" },
-        ServerHop = { System = "Smart Server Hop", Status = "VERIFIED", Detail = "Public API + Visited Cache + Cooldown" },
+        ServerHop = { System = "Smart Server Hop", Status = "PARTIALLY VERIFIED", Detail = "Public API + Visited Cache + Cooldown" },
     },
 }
 
@@ -34337,6 +34337,7 @@ local State = {
     AutoLevelAutoResume = true,
     AutoLevelTimeout = 25,
     FruitsAutoCollect = false,
+    FruitsNotifySpawn = true,
     FruitsHopIfEmpty = false,
     FruitsHopCooldown = 30,
     DropsAutoCollect = false,
@@ -34930,6 +34931,10 @@ local Discovery = {
     Remotes = {},
     Stats = {},
     UiHints = {},
+    Prompts = {},
+    Clicks = {},
+    Interactives = {},
+    QuestUiElements = {},
     StoredFruits = {},
     InventoryItems = {},
     SessionLootLog = {},
@@ -35249,7 +35254,7 @@ function Discovery:_extractPlayerLevel()
     State.PlayerLevel = foundLevel
     if foundLevel then
         State.PlayerLevelSource = foundSource
-        VerifyRegistry:Set("PlayerLevel", "VERIFIED", foundSource .. " = " .. tostring(foundLevel))
+        VerifyRegistry:Set("PlayerLevel", "PARTIALLY VERIFIED", "Detected " .. foundSource .. " = " .. tostring(foundLevel))
     else
         State.PlayerLevelSource = "Unverified"
         VerifyRegistry:Set("PlayerLevel", "UNVERIFIED", "No Level stat matched yet")
@@ -35537,6 +35542,7 @@ function Discovery:ScanWorkspace(includeRemotes)
     local batchSize = math.max(State.ScanBatchSize or 400, 50)
     local nextEnemies, nextBosses, nextNpcs = {}, {}, {}
     local nextFruits, nextChests, nextDrops, nextIslands = {}, {}, {}, {}
+    local nextPrompts, nextClicks, nextInteractives = {}, {}, {}
     local seenNpc, seenChest, seenFruit, seenDrop, seenIsland, seenMob = {}, {}, {}, {}, {}, {}
 
     local wsDesc = Workspace:GetDescendants()
@@ -35562,6 +35568,20 @@ function Discovery:ScanWorkspace(includeRemotes)
                 self:_attachHumanoidLifecycle(model, desc, false)
             end
         elseif desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") then
+            if desc:IsA("ProximityPrompt") then
+                local info = ("Action='%s' | Obj='%s' | Dist=%.0f | En=%s"):format(
+                    tostring(desc.ActionText or ""),
+                    tostring(desc.ObjectText or ""),
+                    tonumber(desc.MaxActivationDistance) or 0,
+                    tostring(desc.Enabled)
+                )
+                table.insert(nextPrompts, { Info = info, Path = desc:GetFullName() })
+                table.insert(nextInteractives, { Type = "ProximityPrompt", Info = info, Path = desc:GetFullName() })
+            else
+                local info = ("MaxDist=%.0f"):format(tonumber(desc.MaxActivationDistance) or 0)
+                table.insert(nextClicks, { Info = info, Path = desc:GetFullName() })
+                table.insert(nextInteractives, { Type = "ClickDetector", Info = info, Path = desc:GetFullName() })
+            end
             local host = desc.Parent
             if host and host:IsA("BasePart") and host.Parent and host.Parent:IsA("Model") then
                 host = host.Parent
@@ -35664,13 +35684,27 @@ function Discovery:ScanWorkspace(includeRemotes)
         end)
     end
 
-    -- Read-only PlayerGui hints (never invokes or clicks UI)
+    -- Read-only PlayerGui hints & quest/progression text elements (never invokes or clicks UI)
     local nextUiHints = {}
+    local nextQuestUi = {}
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if pgui then
         for _, gui in ipairs(pgui:GetChildren()) do
-            if gui:IsA("ScreenGui") and hasKeyword(gui.Name, { "quest", "level", "exp", "stat", "fruit", "shop", "boss", "hud", "main" }) then
-                table.insert(nextUiHints, gui:GetFullName())
+            if gui:IsA("ScreenGui") and hasKeyword(gui.Name, { "quest", "level", "exp", "stat", "fruit", "gacha", "shop", "dialog", "npc", "boss", "hud", "main" }) then
+                table.insert(nextUiHints, ("%s (Enabled=%s)"):format(gui:GetFullName(), tostring(gui.Enabled)))
+                if #nextQuestUi < 100 and hasKeyword(gui.Name, { "quest", "dialog", "npc", "fruit", "gacha", "stat", "shop" }) then
+                    for _, el in ipairs(gui:GetDescendants()) do
+                        if (el:IsA("TextLabel") or el:IsA("TextButton")) and type(el.Text) == "string" then
+                            local cleanTxt = el.Text:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+                            if #cleanTxt > 0 and #cleanTxt <= 100 then
+                                table.insert(nextQuestUi, ("%s [%s | Vis=%s] = '%s'"):format(el:GetFullName(), el.ClassName, tostring(el.Visible), cleanTxt))
+                                if #nextQuestUi >= 100 then
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end
@@ -35723,6 +35757,10 @@ function Discovery:ScanWorkspace(includeRemotes)
     self.Islands = nextIslands
     self.Remotes = nextRemotes
     self.UiHints = nextUiHints
+    self.Prompts = nextPrompts
+    self.Clicks = nextClicks
+    self.Interactives = nextInteractives
+    self.QuestUiElements = nextQuestUi
 
     self._seenFruits = setmetatable({}, { __mode = "k" })
     for _, f in ipairs(nextFruits) do self._seenFruits[f.Instance] = true end
@@ -35909,6 +35947,39 @@ function Discovery:BuildReport()
         table.insert(lines, ("  [%s] %s"):format(child.ClassName, child.Name))
     end
 
+    table.insert(lines, "")
+    table.insert(lines, "-- Player Data Containers (Read-Only) --")
+    for _, child in ipairs(LocalPlayer:GetChildren()) do
+        if child:IsA("Folder") or child:IsA("Configuration") or child:IsA("Backpack") or child:IsA("ValueBase") then
+            table.insert(lines, ("  [%s] %s (Children=%d)"):format(child.ClassName, child.Name, #child:GetChildren()))
+            if not child:IsA("Backpack") and not child:IsA("PlayerScripts") and not child:IsA("PlayerGui") then
+                for idx, sub in ipairs(child:GetChildren()) do
+                    if idx > 25 then
+                        table.insert(lines, ("    ... (%d more)"):format(#child:GetChildren() - 25))
+                        break
+                    end
+                    local extra = ""
+                    if sub:IsA("ValueBase") then
+                        local okV, val = pcall(function() return sub.Value end)
+                        if okV then extra = " = " .. tostring(val) end
+                    end
+                    table.insert(lines, ("    [%s] %s%s"):format(sub.ClassName, sub.Name, extra))
+                end
+            end
+        end
+    end
+
+    table.insert(lines, "")
+    table.insert(lines, "-- Character Hierarchy --")
+    local curChar = CharacterUtil.GetCharacter()
+    if curChar then
+        for _, child in ipairs(curChar:GetChildren()) do
+            table.insert(lines, ("  [%s] %s"):format(child.ClassName, child.Name))
+        end
+    else
+        table.insert(lines, "  (Character not currently spawned)")
+    end
+
     local function appendList(title, items, formatter, limit)
         table.insert(lines, "")
         table.insert(lines, "-- " .. title .. " --")
@@ -35921,17 +35992,30 @@ function Discovery:BuildReport()
         end
     end
 
+    local relevantRemotes = {}
+    local remoteKws = { "quest", "combat", "attack", "hit", "skill", "ability", "fruit", "gacha", "store", "stat", "point", "boss", "raid", "summon", "code", "redeem", "shop", "buy", "boat", "race" }
+    for _, r in ipairs(self.Remotes) do
+        if hasKeyword(r.Path, remoteKws) then
+            table.insert(relevantRemotes, r)
+        end
+    end
+
     appendList("Bosses", self.Bosses, function(b) return b.Model:GetFullName() .. " (MaxHP=" .. math.floor(b.Humanoid.MaxHealth) .. ")" end, 25)
     appendList("Enemies (sample)", self.Enemies, function(e) return e.Model:GetFullName() end, 25)
     appendList("NPCs (sample)", self.Npcs, function(n) return n.Instance:GetFullName() end, 35)
     appendList("Fruits", self.Fruits, function(f) return f.Instance:GetFullName() end, 20)
     appendList("Chests (sample)", self.Chests, function(c) return c.Instance:GetFullName() end, 25)
     appendList("Drops / Materials", self.Drops, function(d) return d.Instance:GetFullName() end, 25)
-    appendList("Inventory Tools", self.InventoryItems, function(t) return ("[%s] %s (%s, Mastery=%s)"):format(t.Category, t.Item, t.Location, t.Mastery) end, 30)
+    appendList("Inventory Tools & Backpack", self.InventoryItems, function(t) return ("[%s] %s (%s, Mastery=%s)"):format(t.Category, t.Item, t.Location, t.Mastery) end, 40)
+    appendList("Stored Fruits (Read-Only)", self.StoredFruits, function(sf) return ("[%s] %s"):format(sf.Source, sf.Fruit) end, 25)
+    appendList("ProximityPrompts", self.Prompts, function(p) return p.Path .. " (" .. p.Info .. ")" end, 50)
+    appendList("ClickDetectors", self.Clicks, function(c) return c.Path .. " (" .. c.Info .. ")" end, 50)
     appendList("Islands / Spawns", self.Islands, function(i) return ("%s @ (%.1f, %.1f, %.1f)"):format(i.Name, i.CFrame.X, i.CFrame.Y, i.CFrame.Z) end, 40)
-    appendList("Stats / Attributes", self.Stats, function(s) return ("[%s] %s = %s"):format(s.Source, s.Name, tostring(s.Value)) end, 40)
-    appendList("PlayerGui Hints", self.UiHints, function(h) return h end, 25)
-    appendList("ReplicatedStorage Remotes", self.Remotes, function(r) return ("[%s] %s"):format(r.ClassName, r.Path) end, 120)
+    appendList("Stats / Attributes", self.Stats, function(s) return ("[%s] %s = %s"):format(s.Source, s.Name, tostring(s.Value)) end, 50)
+    appendList("PlayerGui ScreenGuis", self.UiHints, function(h) return h end, 25)
+    appendList("Quest / Shop / Fruit UI Elements", self.QuestUiElements, function(q) return q end, 60)
+    appendList("Relevant Remotes (Keyword Matched)", relevantRemotes, function(r) return ("[%s] %s"):format(r.ClassName, r.Path) end, 80)
+    appendList("All ReplicatedStorage Remotes", self.Remotes, function(r) return ("[%s] %s"):format(r.ClassName, r.Path) end, 150)
 
     return table.concat(lines, "\n")
 end
@@ -36048,6 +36132,9 @@ function EspEngine:_ensureVisual(inst, category, name)
 end
 
 function EspEngine:_syncTargets()
+    if Runtime.Destroyed then
+        return
+    end
     local function syncList(cat, list, getInst)
         if not self.Categories[cat].Enabled then
             return
@@ -36075,6 +36162,9 @@ function EspEngine:_syncTargets()
 end
 
 function EspEngine:SetCategoryEnabled(category, enabled)
+    if Runtime.Destroyed then
+        return
+    end
     local cfg = self.Categories[category]
     if not cfg then
         return
@@ -37377,7 +37467,7 @@ function BossManager:SyncFromDiscovery()
     end
     VerifyRegistry:Set(
         "BossTracking",
-        liveCount > 0 and "VERIFIED" or "PARTIALLY VERIFIED",
+        "PARTIALLY VERIFIED",
         string.format("Workspace watch active (%d live boss%s)", liveCount, liveCount == 1 and "" or "es")
     )
     self:_emitStatus()
@@ -37677,7 +37767,8 @@ local function registerAllFeatures(uiRefs)
             while Runtime:IsEnabled("AutoApproachEnemy") and not Runtime.Destroyed do
                 local wanted = State.SelectedEnemy
                 local root = CharacterUtil.GetRoot()
-                if wanted and root then
+                local hum = CharacterUtil.GetHumanoid()
+                if wanted and root and hum and hum.Health > 0 then
                     local closest, bestDist = nil, math.huge
                     for _, entry in ipairs(Discovery.Enemies) do
                         if entry.Name == wanted and entry.Model.Parent and entry.Humanoid.Health > 0 and entry.Root.Parent then
@@ -37779,7 +37870,8 @@ local function registerAllFeatures(uiRefs)
 
     local function collectNearestFromList(featureId, entries, cooldowns, cooldownSec, maxDist, extraValidFn, lootKind)
         local root = CharacterUtil.GetRoot()
-        if not root then
+        local hum = CharacterUtil.GetHumanoid()
+        if not root or not hum or hum.Health <= 0 then
             return false
         end
         local now = os.clock()
@@ -38074,20 +38166,38 @@ local function registerAllFeatures(uiRefs)
         Runtime:TrackConnection("Fly", conn)
     end)
 
+    -- Shared Lighting Baseline (prevents Fullbright / LowGfx restore conflicts)
+    local lightingBaseline = nil
+    local function saveLightingBaseline()
+        if not lightingBaseline then
+            lightingBaseline = {
+                Brightness = Lighting.Brightness,
+                ClockTime = Lighting.ClockTime,
+                FogEnd = Lighting.FogEnd,
+                GlobalShadows = Lighting.GlobalShadows,
+                Ambient = Lighting.Ambient,
+            }
+        end
+    end
+    local function restoreLightingIfIdle()
+        if not lightingBaseline then
+            return
+        end
+        if Runtime:IsEnabled("Fullbright") or Runtime:IsEnabled("LowGfx") then
+            return
+        end
+        Lighting.Brightness = lightingBaseline.Brightness
+        Lighting.ClockTime = lightingBaseline.ClockTime
+        Lighting.FogEnd = lightingBaseline.FogEnd
+        Lighting.GlobalShadows = lightingBaseline.GlobalShadows
+        Lighting.Ambient = lightingBaseline.Ambient
+        lightingBaseline = nil
+    end
+
     -- Fullbright
     Runtime:RegisterFeature("Fullbright", function()
-        local origBrightness = Lighting.Brightness
-        local origClockTime = Lighting.ClockTime
-        local origFogEnd = Lighting.FogEnd
-        local origGlobalShadows = Lighting.GlobalShadows
-        local origAmbient = Lighting.Ambient
-        Runtime:SaveBackup("Fullbright", function()
-            Lighting.Brightness = origBrightness
-            Lighting.ClockTime = origClockTime
-            Lighting.FogEnd = origFogEnd
-            Lighting.GlobalShadows = origGlobalShadows
-            Lighting.Ambient = origAmbient
-        end)
+        saveLightingBaseline()
+        Runtime:SaveBackup("Fullbright", restoreLightingIfIdle)
         Lighting.Brightness = 2
         Lighting.ClockTime = 14
         Lighting.FogEnd = 100000
@@ -38095,12 +38205,15 @@ local function registerAllFeatures(uiRefs)
         Lighting.Ambient = Color3.fromRGB(178, 178, 178)
     end, function()
         Runtime:RestoreBackup("Fullbright")
+        if Runtime:IsEnabled("LowGfx") then
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = math.max(Lighting.FogEnd, 50000)
+        end
     end)
 
     -- Low Graphics / Performance Mode (Reversible Light & Effect Optimization, batched)
     Runtime:RegisterFeature("LowGfx", function()
-        local origShadows = Lighting.GlobalShadows
-        local origFogEnd = Lighting.FogEnd
+        saveLightingBaseline()
         local changedEffects = {}
         local changedParts = {}
         for _, inst in ipairs(Lighting:GetChildren()) do
@@ -38114,10 +38227,7 @@ local function registerAllFeatures(uiRefs)
         Lighting.GlobalShadows = false
         Lighting.FogEnd = math.max(Lighting.FogEnd, 50000)
         Runtime:SaveBackup("LowGfx", function()
-            if not Runtime:IsEnabled("Fullbright") then
-                Lighting.GlobalShadows = origShadows
-                Lighting.FogEnd = origFogEnd
-            end
+            restoreLightingIfIdle()
             for inst in pairs(changedEffects) do
                 if inst.Parent then
                     pcall(function() inst.Enabled = true end)
@@ -38367,6 +38477,14 @@ local function buildUI()
     })
 
     TabHome:Section("Quick Actions")
+    local function triggerEmergencyStop()
+        Runtime:EmergencyStop()
+        if uiRefs.SetStatus then
+            uiRefs.SetStatus("Runtime", "Stopped (Emergency)", "Warning")
+        end
+        Runtime:Notify("Config", "Emergency Stop", "All active automation halted immediately.", "Warning", 3)
+    end
+
     TabHome:ButtonRow({
         {
             Name = "Scan World",
@@ -38384,11 +38502,7 @@ local function buildUI()
             Name = "Emergency Stop",
             Icon = "octagon-alert",
             Style = "Danger",
-            Callback = function()
-                Runtime:EmergencyStop()
-                uiRefs.SetStatus("Runtime", "Stopped (Emergency)", "Warning")
-                Runtime:Notify("Config", "Emergency Stop", "All active automation halted immediately.", "Warning", 3)
-            end,
+            Callback = triggerEmergencyStop,
         },
         {
             Name = "Rejoin",
@@ -39028,8 +39142,11 @@ local function buildUI()
     })
     uiRefs.FruitNotifyToggle = TabFruits:Toggle({
         Name = "Notify on Fruit Spawn",
-        Default = true,
+        Default = State.FruitsNotifySpawn,
         Flag = "Fruits_NotifySpawn",
+        Callback = function(v)
+            State.FruitsNotifySpawn = v
+        end,
     })
     TabFruits:Toggle({
         Name = "Auto Collect Spawned Fruits",
@@ -39640,10 +39757,10 @@ local function buildUI()
         end,
     })
 
-    TabPlayer:Section("Stat Allocation Planner (Gated)")
+    TabPlayer:Section("Stat Priority Planner (Config Only — Auto Allocate Disabled)")
     TabPlayer:Paragraph({
         Name = "Stat Allocation Remote Notice",
-        Content = "Auto-allocating stat points remains UNAVAILABLE until Vox Seas upgrade RemoteEvents are verified. Reference scaling: Melee (+0.3), Endurance (+5 HP/Stamina), Sword (+0.3), Gun (+0.15), Fruit (+0.2).",
+        Content = "Auto-allocating stat points remains UNAVAILABLE until Vox Seas upgrade RemoteEvents are verified. These sliders only save preferred build ratios locally. Reference scaling: Melee (+0.3), Endurance (+5 HP/Stamina), Sword (+0.3), Gun (+0.15), Fruit (+0.2).",
         Icon = "lock",
     })
     TabPlayer:Slider({
@@ -40110,11 +40227,7 @@ local function buildUI()
             Name = "Emergency Stop",
             Icon = "octagon-alert",
             Style = "Warning",
-            Callback = function()
-                Runtime:EmergencyStop()
-                uiRefs.SetStatus("Runtime", "Stopped (Emergency)", "Warning")
-                Runtime:Notify("Config", "Emergency Stop", "Stopped all active automation cleanly.", "Warning", 3)
-            end,
+            Callback = triggerEmergencyStop,
         },
         {
             Name = "Reset Script State",
@@ -40180,10 +40293,7 @@ local function buildUI()
             Name = "Emergency Stop",
             Icon = "octagon-alert",
             Style = "Danger",
-            Callback = function()
-                Runtime:EmergencyStop()
-                uiRefs.SetStatus("Runtime", "Stopped (Emergency)", "Warning")
-            end,
+            Callback = triggerEmergencyStop,
         },
         { Name = "Reset State", Icon = "refresh-cw", Callback = function() Runtime:ResetState() end },
         { Name = "Unload", Icon = "power", Style = "Danger", Callback = function() Runtime:Destroy() end },
@@ -40195,7 +40305,7 @@ local function buildUI()
         Icon = "terminal",
     })
 
-    TabDebug:Section("Runtime Remotes & PlayerGui Inspector (Read-Only)")
+    TabDebug:Section("Runtime Remotes, Prompts & PlayerGui Inspector (Read-Only)")
     local remotesTable = TabDebug:Table({
         Name = "Discovered ReplicatedStorage Remotes",
         Columns = {
@@ -40204,6 +40314,17 @@ local function buildUI()
         },
         Rows = {},
         MaxRows = 8,
+        Search = true,
+    })
+    local interactivesTable = TabDebug:Table({
+        Name = "Discovered Prompts & ClickDetectors",
+        Columns = {
+            { Name = "Type", Key = "Type", Width = 120 },
+            { Name = "Details", Key = "Info", Width = 180 },
+            { Name = "Path", Key = "Path" },
+        },
+        Rows = {},
+        MaxRows = 6,
         Search = true,
     })
     local uiHintsTable = TabDebug:Table({
@@ -40371,6 +40492,7 @@ local function buildUI()
         invTable:SetRows(Discovery.InventoryItems)
         storedFruitsTable:SetRows(Discovery.StoredFruits)
         remotesTable:SetRows(Discovery.Remotes)
+        interactivesTable:SetRows(Discovery.Interactives)
         local uiHintRows = {}
         for _, p in ipairs(Discovery.UiHints) do
             table.insert(uiHintRows, { Path = p })
