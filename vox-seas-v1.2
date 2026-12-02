@@ -33651,6 +33651,10 @@ do
     end
 end
 
+local hasVirtualUser = pcall(function()
+    return game:GetService("VirtualUser") ~= nil
+end)
+
 Compat.Caps = {
     hookmetamethod = type(Compat._fn.hookmetamethod) == "function",
     getgc = type(Compat._fn.getgc) == "function",
@@ -33672,9 +33676,21 @@ Compat.Caps = {
     queueonteleport = type(Compat._fn.queueonteleport) == "function",
     gethui = type(Compat._fn.gethui) == "function",
     cloneref = type(Compat._fn.cloneref) == "function",
+    virtualuser = hasVirtualUser,
     files = type(Compat._fn.readfile) == "function" and type(Compat._fn.writefile) == "function" and type(Compat._fn.isfile) == "function",
     request = type(Compat._fn.request) == "function",
 }
+
+function Compat.GetCapsSummary()
+    local supported, total = 0, 0
+    for _, v in pairs(Compat.Caps) do
+        total += 1
+        if v == true then
+            supported += 1
+        end
+    end
+    return ("%d/%d APIs"):format(supported, total)
+end
 
 function Compat.GetEnv()
     if Compat._fn.getgenv then
@@ -34133,6 +34149,12 @@ local Runtime = {
     ErrorCount = 0,
     LastError = "None",
     PerfWarnings = {},
+    Priority = {
+        CRITICAL = 1,
+        HIGH = 2,
+        NORMAL = 3,
+        LOW = 4,
+    },
     Perf = {
         Fps = nil,
         MinFps = nil,
@@ -34142,6 +34164,20 @@ local Runtime = {
         Throttled = false,
         LastThrottleWarnAt = 0,
         UpdatedAt = 0,
+    },
+    Scheduler = {
+        Tasks = {},
+        TaskOrder = {},
+        Running = false,
+        HeartbeatConn = nil,
+        SlowThresholdMs = Compat.IsMobile() and 8.0 or 12.0,
+        TotalCycles = 0,
+        TotalExecutions = 0,
+        OverBudgetFrames = 0,
+        LastFrameMs = 0,
+        FrameCount = 0,
+        FpsWindowStart = 0,
+        MaxTasksPerCycle = Compat.IsMobile() and 5 or 8,
     },
     NotifyPrefs = {
         Enabled = true,
@@ -34235,8 +34271,23 @@ function Runtime:ResetPerfStats()
     table.clear(self._perfWarnTimes)
     table.clear(self._warnTimes)
     self.Perf.MinFps = self.Perf.Fps
-    self.Perf.PeakLuaMemMb = self.Perf.LuaMemMb or (collectgarbage("count") / 1024)
+    self.Perf.PeakLuaMemMb = self.Perf.LuaMemMb or 0
     self.Perf.Throttled = false
+    self.Scheduler.TotalCycles = 0
+    self.Scheduler.TotalExecutions = 0
+    self.Scheduler.OverBudgetFrames = 0
+    self.Scheduler.LastFrameMs = 0
+    for _, t in pairs(self.Scheduler.Tasks) do
+        t.Runs = 0
+        t.Errors = 0
+        t.ConsecutiveErrors = 0
+        t.TotalMs = 0
+        t.LastMs = 0
+        t.AvgMs = 0
+        t.MaxMs = 0
+        t.SlowCount = 0
+        t.LastError = nil
+    end
     self:Debug("Runtime", "Performance statistics reset")
 end
 
@@ -34334,6 +34385,302 @@ function Runtime:GetManagedConnectionCount()
     return total
 end
 
+function Runtime:IsUiHidden()
+    if not self.Window then
+        return false
+    end
+    return self.Window.Open == false or self.Window.Minimized == true
+end
+
+function Runtime:_rebuildSchedulerOrder()
+    local order = {}
+    for id in pairs(self.Scheduler.Tasks) do
+        table.insert(order, id)
+    end
+    table.sort(order, function(aId, bId)
+        local a = self.Scheduler.Tasks[aId]
+        local b = self.Scheduler.Tasks[bId]
+        if not a or not b then
+            return aId < bId
+        end
+        if a.Priority ~= b.Priority then
+            return a.Priority < b.Priority
+        end
+        return aId < bId
+    end)
+    self.Scheduler.TaskOrder = order
+end
+
+function Runtime:StopSchedulerIfIdle()
+    local sched = self.Scheduler
+    if #sched.TaskOrder == 0 and sched.HeartbeatConn then
+        if sched.HeartbeatConn.Connected then
+            pcall(sched.HeartbeatConn.Disconnect, sched.HeartbeatConn)
+        end
+        sched.HeartbeatConn = nil
+        sched.Running = false
+    end
+end
+
+function Runtime:_pumpScheduler()
+    if self.Destroyed then
+        local sched = self.Scheduler
+        if sched.HeartbeatConn and sched.HeartbeatConn.Connected then
+            pcall(sched.HeartbeatConn.Disconnect, sched.HeartbeatConn)
+        end
+        sched.HeartbeatConn = nil
+        sched.Running = false
+        return
+    end
+
+    local sched = self.Scheduler
+    local now = os.clock()
+    sched.FrameCount += 1
+    if sched.FpsWindowStart <= 0 then
+        sched.FpsWindowStart = now
+    elseif (now - sched.FpsWindowStart) >= 0.5 then
+        local elapsed = math.max(now - sched.FpsWindowStart, 0.05)
+        local fps = sched.FrameCount / elapsed
+        sched.FrameCount = 0
+        sched.FpsWindowStart = now
+        self.Perf.Fps = fps
+        if not self.Perf.MinFps or fps < self.Perf.MinFps then
+            self.Perf.MinFps = fps
+        end
+        self.Perf.Throttled = fps < 22
+        if self.Perf.Throttled then
+            self:RecordPerfWarning("LowFPS", ("Low FPS (%.0f); scheduler intervals relaxed"):format(fps))
+        end
+    end
+
+    local budgetMs = math.clamp((State and tonumber(State.SchedulerBudgetMs)) or (Compat.IsMobile() and 3.5 or 6.0), 1.0, 20.0)
+    local budgetSec = budgetMs / 1000
+    local mobilePerf = State and State.MobilePerfMode == true
+    local slowThreshMs = mobilePerf and 8.0 or sched.SlowThresholdMs
+    local maxTasks = mobilePerf and 4 or sched.MaxTasksPerCycle
+    local uiHidden = (State and State.PauseNonEssentialWhenHidden ~= false) and self:IsUiHidden()
+    local throttle = self:GetThrottleFactor()
+
+    local snapshot = {}
+    for _, id in ipairs(sched.TaskOrder) do
+        table.insert(snapshot, id)
+    end
+
+    local executed = 0
+    for _, id in ipairs(snapshot) do
+        if self.Destroyed then
+            break
+        end
+        local taskObj = sched.Tasks[id]
+        if taskObj and taskObj.Enabled then
+            if taskObj.FeatureId and (not self:IsEnabled(taskObj.FeatureId) or taskObj.FeatureToken ~= self:GetFeatureToken(taskObj.FeatureId)) then
+                self:UnscheduleTask(id, true)
+            elseif now >= taskObj.NextRunAt then
+                if taskObj.PauseWhenHidden and uiHidden then
+                    taskObj.Paused = true
+                    taskObj.PausedReason = "UI Hidden"
+                    taskObj.NextRunAt = now + 0.5
+                else
+                    taskObj.Paused = false
+                    taskObj.PausedReason = nil
+                    if executed >= 1 and ((os.clock() - now) >= budgetSec or executed >= maxTasks) then
+                        sched.OverBudgetFrames += 1
+                        break
+                    end
+                    executed += 1
+                    local myGen = taskObj.Generation
+                    local t0 = os.clock()
+                    local ok, waitOverride = pcall(taskObj.Fn, myGen, now)
+                    local dtMs = (os.clock() - t0) * 1000
+
+                    if self.Destroyed then
+                        break
+                    end
+                    if sched.Tasks[id] == taskObj and taskObj.Generation == myGen and taskObj.Enabled then
+                        taskObj.Runs += 1
+                        sched.TotalExecutions += 1
+                        taskObj.TotalMs += dtMs
+                        taskObj.LastMs = dtMs
+                        taskObj.AvgMs = taskObj.TotalMs / taskObj.Runs
+                        if dtMs > taskObj.MaxMs then
+                            taskObj.MaxMs = dtMs
+                        end
+                        if dtMs >= slowThreshMs then
+                            taskObj.SlowCount += 1
+                            self:RecordPerfWarning("SlowTask:" .. id, ("%s took %.1f ms"):format(id, dtMs))
+                        end
+                        if not ok then
+                            taskObj.Errors += 1
+                            taskObj.ConsecutiveErrors += 1
+                            taskObj.LastError = tostring(waitOverride)
+                            self:Warn(id, waitOverride)
+                            taskObj.NextRunAt = os.clock() + math.min(0.4 * taskObj.ConsecutiveErrors, 4.0)
+                        else
+                            taskObj.ConsecutiveErrors = 0
+                            local baseWait = (type(waitOverride) == "number" and waitOverride)
+                                or (type(taskObj.GetInterval) == "function" and taskObj.GetInterval())
+                                or taskObj.Interval
+                            local effWait = math.max(tonumber(baseWait) or 0.25, 0.05)
+                            if taskObj.Adaptive then
+                                if mobilePerf then
+                                    effWait *= taskObj.MobileMultiplier
+                                end
+                                effWait *= throttle
+                            end
+                            taskObj.NextRunAt = os.clock() + effWait
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    sched.LastFrameMs = (os.clock() - now) * 1000
+    sched.TotalCycles += 1
+end
+
+function Runtime:EnsureSchedulerStarted()
+    local sched = self.Scheduler
+    if self.Destroyed or #sched.TaskOrder == 0 then
+        return
+    end
+    if sched.HeartbeatConn and sched.HeartbeatConn.Connected then
+        return
+    end
+    sched.Running = true
+    sched.FpsWindowStart = os.clock()
+    sched.FrameCount = 0
+    sched.HeartbeatConn = RunService.Heartbeat:Connect(function()
+        self:_pumpScheduler()
+    end)
+end
+
+function Runtime:ScheduleTask(id, opts)
+    if self.Destroyed or type(id) ~= "string" or type(opts) ~= "table" or type(opts.Fn) ~= "function" then
+        return nil
+    end
+    local sched = self.Scheduler
+    local existing = sched.Tasks[id]
+    local gen = (existing and existing.Generation or 0) + 1
+    local featId = opts.FeatureId
+    local taskObj = {
+        Id = id,
+        Generation = gen,
+        FeatureId = featId,
+        FeatureToken = featId and self:GetFeatureToken(featId) or nil,
+        Priority = math.clamp(tonumber(opts.Priority) or self.Priority.NORMAL, 1, 4),
+        Interval = math.max(tonumber(opts.Interval) or 0.25, 0.05),
+        GetInterval = opts.GetInterval,
+        PauseWhenHidden = opts.PauseWhenHidden == true,
+        Adaptive = opts.Adaptive ~= false,
+        MobileMultiplier = tonumber(opts.MobileMultiplier) or 1.4,
+        Fn = opts.Fn,
+        OnStop = opts.OnStop,
+        Enabled = true,
+        Paused = false,
+        PausedReason = nil,
+        NextRunAt = (opts.RunImmediately ~= false) and 0 or (os.clock() + math.max(tonumber(opts.InitialDelay) or tonumber(opts.Interval) or 0.25, 0.01)),
+        Runs = existing and existing.Runs or 0,
+        Errors = existing and existing.Errors or 0,
+        ConsecutiveErrors = 0,
+        TotalMs = existing and existing.TotalMs or 0,
+        LastMs = existing and existing.LastMs or 0,
+        AvgMs = existing and existing.AvgMs or 0,
+        MaxMs = existing and existing.MaxMs or 0,
+        SlowCount = existing and existing.SlowCount or 0,
+        LastError = nil,
+    }
+    sched.Tasks[id] = taskObj
+    self:_rebuildSchedulerOrder()
+    self:EnsureSchedulerStarted()
+    return id, gen
+end
+
+function Runtime:UnscheduleTask(id, runStopHook)
+    local sched = self.Scheduler
+    local taskObj = sched.Tasks[id]
+    if not taskObj then
+        return
+    end
+    taskObj.Generation += 1
+    taskObj.Enabled = false
+    sched.Tasks[id] = nil
+    self:_rebuildSchedulerOrder()
+    if runStopHook ~= false and type(taskObj.OnStop) == "function" then
+        local ok, err = pcall(taskObj.OnStop)
+        if not ok then
+            self:Warn(id, "Unschedule OnStop error: " .. tostring(err))
+        end
+    end
+    self:StopSchedulerIfIdle()
+end
+
+function Runtime:UnscheduleAll(keepIds)
+    local keep = type(keepIds) == "table" and keepIds or {}
+    local toRemove = {}
+    for id in pairs(self.Scheduler.Tasks) do
+        if not keep[id] then
+            table.insert(toRemove, id)
+        end
+    end
+    for _, id in ipairs(toRemove) do
+        self:UnscheduleTask(id, true)
+    end
+    if not next(self.Scheduler.Tasks) and self.Scheduler.HeartbeatConn then
+        if self.Scheduler.HeartbeatConn.Connected then
+            pcall(self.Scheduler.HeartbeatConn.Disconnect, self.Scheduler.HeartbeatConn)
+        end
+        self.Scheduler.HeartbeatConn = nil
+        self.Scheduler.Running = false
+    end
+end
+
+function Runtime:GetSchedulerSnapshot()
+    local sched = self.Scheduler
+    local prioLabels = { "CRIT", "HIGH", "NORM", "LOW" }
+    local rows = {}
+    local activeCount, totalCount, totalAvgSum, slowTotal = 0, 0, 0, 0
+    local maxTaskMs = 0
+
+    for _, id in ipairs(sched.TaskOrder) do
+        local t = sched.Tasks[id]
+        if t and t.Enabled then
+            totalCount += 1
+            if not t.Paused then
+                activeCount += 1
+            end
+            totalAvgSum += t.AvgMs
+            slowTotal += t.SlowCount
+            if t.MaxMs > maxTaskMs then
+                maxTaskMs = t.MaxMs
+            end
+            local stText = t.Paused and ("Paused (" .. tostring(t.PausedReason or "Hidden") .. ")")
+                or (t.ConsecutiveErrors > 0 and ("Err x" .. t.ConsecutiveErrors) or "Active")
+            table.insert(rows, {
+                Task = t.Id,
+                Prio = prioLabels[t.Priority] or tostring(t.Priority),
+                Runs = tostring(t.Runs),
+                AvgMs = string.format("%.2f", t.AvgMs),
+                MaxMs = string.format("%.2f", t.MaxMs),
+                State = stText,
+            })
+        end
+    end
+
+    return {
+        ActiveCount = activeCount,
+        TotalCount = totalCount,
+        TotalExecutions = sched.TotalExecutions,
+        OverBudgetFrames = sched.OverBudgetFrames,
+        LastFrameMs = sched.LastFrameMs,
+        AvgTaskMs = totalCount > 0 and (totalAvgSum / totalCount) or 0,
+        MaxTaskMs = maxTaskMs,
+        SlowTotal = slowTotal,
+        BudgetMs = math.clamp((State and tonumber(State.SchedulerBudgetMs)) or (Compat.IsMobile() and 3.5 or 6.0), 1.0, 20.0),
+        Rows = rows,
+    }
+end
+
 function Runtime:GetActiveWorkerCounts()
     local total = 0
     local byBucket = {}
@@ -34350,6 +34697,12 @@ function Runtime:GetActiveWorkerCounts()
         if alive > 0 then
             byBucket[name] = alive
             total += alive
+        end
+    end
+    for id, taskObj in pairs(self.Scheduler.Tasks) do
+        if taskObj.Enabled and not taskObj.Paused then
+            byBucket[id] = (byBucket[id] or 0) + 1
+            total += 1
         end
     end
     return total, byBucket
@@ -34397,37 +34750,27 @@ function Runtime:Spawn(bucketName, fn)
     return threadHandle
 end
 
-function Runtime:SpawnFeatureLoop(featureId, tickFn, getIntervalFn)
+function Runtime:SpawnFeatureLoop(featureId, tickFn, getIntervalFn, opts)
     local feat = self.Features[featureId]
     if not feat or self.Destroyed or not feat.Enabled then
         return nil
     end
-    local myToken = feat.Token
-    -- Ensure no prior task remains active for this feature
+    local cfg = type(opts) == "table" and opts or {}
     self:ClearBucket(featureId)
-    return self:Spawn(featureId, function()
-        while myToken == feat.Token and feat.Enabled and not self.Destroyed do
-            local ok, waitOverride = pcall(tickFn, myToken)
-            if myToken ~= feat.Token or not feat.Enabled or self.Destroyed then
-                break
-            end
-            if not ok then
-                feat.ConsecutiveErrors += 1
-                self:Warn(featureId, waitOverride)
-                if feat.ConsecutiveErrors >= 3 then
-                    self:RecordPerfWarning(featureId, "Repeated worker errors (" .. feat.ConsecutiveErrors .. "x)")
-                end
-                local errWait = math.min(0.4 * feat.ConsecutiveErrors, 3.0)
-                task.wait(errWait)
-            else
-                feat.ConsecutiveErrors = 0
-                local stepWait = type(waitOverride) == "number" and waitOverride
-                    or (type(getIntervalFn) == "function" and getIntervalFn())
-                    or 0.25
-                task.wait(math.max(stepWait, 0.05))
-            end
-        end
-    end)
+    return self:ScheduleTask(featureId, {
+        FeatureId = featureId,
+        Priority = cfg.Priority or self.Priority.HIGH,
+        Interval = cfg.Interval or (type(getIntervalFn) == "function" and getIntervalFn()) or 0.25,
+        GetInterval = getIntervalFn,
+        PauseWhenHidden = cfg.PauseWhenHidden,
+        Adaptive = cfg.Adaptive,
+        MobileMultiplier = cfg.MobileMultiplier,
+        OnStop = cfg.OnStop,
+        RunImmediately = cfg.RunImmediately ~= false,
+        Fn = function(_, now)
+            return tickFn(self:GetFeatureToken(featureId), now)
+        end,
+    })
 end
 
 function Runtime:ClearBucket(bucketName)
@@ -34504,15 +34847,18 @@ function Runtime:SetFeature(id, enabled)
     feat.ConsecutiveErrors = 0
     feat.Enabled = enabled
     if enabled then
+        self:UnscheduleTask(id, false)
         self:ClearBucket(id)
         local ok, err = pcall(feat.OnEnable)
         if not ok then
             feat.Token += 1
             feat.Enabled = false
+            self:UnscheduleTask(id, false)
             self:ClearBucket(id)
             self:Warn(id, "Enable failed: " .. tostring(err))
         end
     else
+        self:UnscheduleTask(id, false)
         self:ClearBucket(id)
         local ok, err = pcall(feat.OnDisable)
         if not ok then
@@ -34576,6 +34922,12 @@ local PRESERVED_PREF_FLAGS = {
     Settings_UIScale = true,
     Settings_UIAdaptive = true,
     Settings_TogglePlatform = true,
+    Settings_MobilePerfMode = true,
+    Settings_PauseHidden = true,
+    Settings_SchedulerBudget = true,
+    Settings_TelemetryInterval = true,
+    Settings_AdaptiveThrottle = true,
+    Settings_ScanBatch = true,
     Fruits_NotifySpawn = true,
     Boss_NotifySpawn = true,
 }
@@ -34587,6 +34939,10 @@ function Runtime:EmergencyStop()
     if self._onStopDiscovery then
         pcall(self._onStopDiscovery)
     end
+    self:UnscheduleAll({
+        MainIslandSync = true,
+        CacheMaintenance = true,
+    })
     for id, feat in pairs(self.Features) do
         feat.Token += 1
         if feat.Enabled then
@@ -34599,6 +34955,7 @@ function Runtime:EmergencyStop()
     end
     for _, transientBucket in ipairs({
         "MovementTween",
+        "MovementChar",
         "ManualTweenBoss",
         "ManualTweenFruit",
         "ManualTweenIsland",
@@ -34654,6 +35011,8 @@ function Runtime:Destroy()
         pcall(self._onStopDiscovery)
     end
 
+    self:UnscheduleAll(nil)
+
     for id, feat in pairs(self.Features) do
         feat.Token += 1
         if feat.Enabled then
@@ -34701,9 +35060,12 @@ Compat.GetEnv()[GLOBAL_KEY] = Runtime
 -- ============================================================================
 local State = {
     PollInterval = 0.25,
-    ScanBatchSize = 400,
+    ScanBatchSize = Compat.IsMobile() and 200 or 400,
     TelemetryInterval = 1.0,
     AdaptiveThrottle = true,
+    MobilePerfMode = Compat.IsMobile(),
+    PauseNonEssentialWhenHidden = true,
+    SchedulerBudgetMs = Compat.IsMobile() and 3.5 or 6.0,
     EspMaxDistance = 4000,
     TweenSpeed = 220,
     ApproachOffset = Vector3.new(0, 6, 4),
@@ -34740,6 +35102,9 @@ local State = {
     PlayerMasteryText = "Unverified",
     CurrentIsland = "Unknown",
     CurrentIslandName = nil,
+    AttributeLocation = nil,
+    ProximityIsland = nil,
+    IslandConflict = nil,
     QuestStatus = "Unverified",
     QuestActiveName = nil,
     QuestCompletedFlag = false,
@@ -35066,6 +35431,57 @@ function ProgressionDB.NameMatches(candidateName, targetList)
     return false
 end
 
+local KNOWN_BOSS_NAMES = {}
+local KNOWN_MOB_NAMES = {}
+local function indexKnownName(map, rawName)
+    local norm = ProgressionDB.NormalizeName(rawName)
+    if norm ~= "" then
+        map[norm] = true
+    end
+    for part in string.gmatch(tostring(rawName or ""), "[^/,]+") do
+        local np = ProgressionDB.NormalizeName(part)
+        if np ~= "" and #np >= 4 then
+            map[np] = true
+        end
+    end
+end
+for _, stage in ipairs(ProgressionDB.Islands) do
+    for _, b in ipairs(stage.Bosses or {}) do
+        indexKnownName(KNOWN_BOSS_NAMES, b)
+    end
+    for _, m in ipairs(stage.Mobs or {}) do
+        indexKnownName(KNOWN_MOB_NAMES, m)
+    end
+end
+for _, w in ipairs(ProgressionDB.WorldBosses.WantedPirates or {}) do
+    indexKnownName(KNOWN_BOSS_NAMES, w)
+end
+for _, wb in ipairs(ProgressionDB.WorldBosses.WorldBosses or {}) do
+    indexKnownName(KNOWN_BOSS_NAMES, wb.Name)
+end
+for _, sb in ipairs(ProgressionDB.WorldBosses.SummonBosses or {}) do
+    indexKnownName(KNOWN_BOSS_NAMES, sb.Name)
+end
+
+function ProgressionDB.IsKnownBossName(name)
+    local norm = ProgressionDB.NormalizeName(name)
+    if norm == "" then
+        return false
+    end
+    if KNOWN_BOSS_NAMES[norm] then
+        return true
+    end
+    return false
+end
+
+function ProgressionDB.IsKnownMobName(name)
+    local norm = ProgressionDB.NormalizeName(name)
+    if norm == "" then
+        return false
+    end
+    return KNOWN_MOB_NAMES[norm] == true
+end
+
 for _, stage in ipairs(ProgressionDB.Islands) do
     stage.QuestVerified = false
     stage.DiscoveryStatus = "UNVERIFIED"
@@ -35107,9 +35523,14 @@ function ProgressionDB:EvaluateRuntime(discovery)
 
         local matchedQuestNpc = nil
         if stage.QuestGiver then
-            for _, npc in ipairs(discovery.Npcs) do
-                if self.NameMatches(npc.Name, stage.QuestGiverAliases) then
-                    matchedQuestNpc = npc
+            for _, pool in ipairs({ discovery.QuestActors or {}, discovery.Npcs or {} }) do
+                for _, npc in ipairs(pool) do
+                    if self.NameMatches(npc.Name, stage.QuestGiverAliases) then
+                        matchedQuestNpc = npc
+                        break
+                    end
+                end
+                if matchedQuestNpc then
                     break
                 end
             end
@@ -35223,15 +35644,168 @@ end
 local Movement = {
     _activeTween = nil,
     _token = 0,
+    _owner = nil,
+    _dest = nil,
+    _deadline = 0,
+    _onArrived = nil,
+    _cachedChar = nil,
+    _cachedParts = {},
+    _origCollide = setmetatable({}, { __mode = "k" }),
 }
+
+function Movement:_getCharParts(char)
+    if not char or not char.Parent then
+        return {}
+    end
+    if char ~= self._cachedChar then
+        Runtime:ClearBucket("MovementChar")
+        self._cachedChar = char
+        table.clear(self._cachedParts)
+        table.clear(self._origCollide)
+        for _, desc in ipairs(char:GetDescendants()) do
+            if desc:IsA("BasePart") then
+                self._origCollide[desc] = desc.CanCollide
+                table.insert(self._cachedParts, desc)
+            end
+        end
+        Runtime:TrackConnection("MovementChar", char.DescendantAdded:Connect(function(desc)
+            if desc:IsA("BasePart") and self._origCollide[desc] == nil then
+                self._origCollide[desc] = desc.CanCollide
+                table.insert(self._cachedParts, desc)
+            end
+        end))
+        Runtime:TrackConnection("MovementChar", char.DescendantRemoving:Connect(function(desc)
+            if self._origCollide[desc] ~= nil then
+                self._origCollide[desc] = nil
+                local idx = table.find(self._cachedParts, desc)
+                if idx then
+                    table.remove(self._cachedParts, idx)
+                end
+            end
+        end))
+    end
+    return self._cachedParts
+end
 
 function Movement:Cancel()
     self._token += 1
+    self._owner = nil
+    self._dest = nil
+    self._deadline = 0
+    self._onArrived = nil
     if self._activeTween then
         pcall(self._activeTween.Cancel, self._activeTween)
         self._activeTween = nil
     end
     Runtime:ClearBucket("MovementTween")
+end
+
+function Movement:_bindTweenPhysics(myToken, parts, deadline, autoCancelOnExpire)
+    Runtime:TrackCleanup("MovementTween", function()
+        if not Runtime:IsEnabled("Noclip") then
+            for i = #parts, 1, -1 do
+                local part = parts[i]
+                if part and part.Parent and self._origCollide[part] ~= nil then
+                    part.CanCollide = self._origCollide[part]
+                end
+            end
+        end
+    end)
+
+    local stepConn = RunService.Stepped:Connect(function()
+        if myToken ~= self._token or Runtime.Destroyed then
+            return
+        end
+        if autoCancelOnExpire and os.clock() >= deadline then
+            self:Cancel()
+            return
+        end
+        local curRoot = CharacterUtil.GetRoot()
+        if curRoot then
+            curRoot.AssemblyLinearVelocity = Vector3.zero
+            curRoot.AssemblyAngularVelocity = Vector3.zero
+        elseif autoCancelOnExpire then
+            self:Cancel()
+            return
+        end
+        for i = #parts, 1, -1 do
+            local part = parts[i]
+            if not part or not part.Parent then
+                table.remove(parts, i)
+            elseif part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end)
+    Runtime:TrackConnection("MovementTween", stepConn)
+end
+
+function Movement:DriveTween(ownerTag, targetCFrame, speed, opts)
+    opts = opts or {}
+    local root = CharacterUtil.GetRoot()
+    local hum = CharacterUtil.GetHumanoid()
+    if not root or not hum or hum.Health <= 0 then
+        if self._owner == ownerTag then
+            self:Cancel()
+        end
+        return "NoChar"
+    end
+
+    local arrivalDist = opts.ArrivalDist or 4
+    local maxDrift = opts.MaxDrift or 12
+    local dist = (root.Position - targetCFrame.Position).Magnitude
+    if dist <= arrivalDist then
+        if self._owner == ownerTag then
+            self:Cancel()
+        end
+        root.CFrame = targetCFrame
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        if type(opts.OnArrived) == "function" then
+            pcall(opts.OnArrived)
+        end
+        return "Arrived"
+    end
+
+    if self._activeTween and self._owner == ownerTag and self._dest and (self._dest - targetCFrame.Position).Magnitude <= maxDrift and os.clock() < self._deadline then
+        self._onArrived = opts.OnArrived
+        return "Moving"
+    end
+
+    self:Cancel()
+    self._token += 1
+    local myToken = self._token
+    self._owner = ownerTag
+    self._dest = targetCFrame.Position
+    self._onArrived = opts.OnArrived
+
+    local moveSpeed = math.max(speed or State.TweenSpeed, 15)
+    local duration = math.clamp(dist / moveSpeed, 0.08, 45)
+    self._deadline = os.clock() + duration + 1.5
+
+    local parts = self:_getCharParts(CharacterUtil.GetCharacter())
+    self:_bindTweenPhysics(myToken, parts, self._deadline, true)
+
+    local tween = TweenService:Create(
+        root,
+        TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+        { CFrame = targetCFrame }
+    )
+    self._activeTween = tween
+
+    Runtime:TrackConnection("MovementTween", tween.Completed:Connect(function(playbackState)
+        if myToken ~= self._token or Runtime.Destroyed then
+            return
+        end
+        local onArr = self._onArrived
+        self:Cancel()
+        if playbackState == Enum.PlaybackState.Completed and type(onArr) == "function" then
+            pcall(onArr)
+        end
+    end))
+
+    tween:Play()
+    return "Moving"
 end
 
 function Movement:TweenTo(targetCFrame, speed, shouldStop, dynamicTargetFn)
@@ -35252,43 +35826,9 @@ function Movement:TweenTo(targetCFrame, speed, shouldStop, dynamicTargetFn)
 
     local moveSpeed = math.max(speed or State.TweenSpeed, 15)
     local duration = math.clamp(dist / moveSpeed, 0.08, 45)
-
-    local char = CharacterUtil.GetCharacter()
-    local noclipParts = {}
-    if char then
-        for _, desc in ipairs(char:GetDescendants()) do
-            if desc:IsA("BasePart") and desc.CanCollide then
-                noclipParts[desc] = true
-            end
-        end
-    end
-
-    Runtime:TrackCleanup("MovementTween", function()
-        if not Runtime:IsEnabled("Noclip") then
-            for part, origCollide in pairs(noclipParts) do
-                if part.Parent then
-                    part.CanCollide = origCollide
-                end
-            end
-        end
-    end)
-
-    local stepConn = RunService.Stepped:Connect(function()
-        if myToken ~= self._token or Runtime.Destroyed then
-            return
-        end
-        local curRoot = CharacterUtil.GetRoot()
-        if curRoot then
-            curRoot.AssemblyLinearVelocity = Vector3.zero
-            curRoot.AssemblyAngularVelocity = Vector3.zero
-        end
-        for part in pairs(noclipParts) do
-            if part.Parent then
-                part.CanCollide = false
-            end
-        end
-    end)
-    Runtime:TrackConnection("MovementTween", stepConn)
+    local deadline = os.clock() + duration + 1.5
+    local parts = self:_getCharParts(CharacterUtil.GetCharacter())
+    self:_bindTweenPhysics(myToken, parts, deadline, false)
 
     local tween = TweenService:Create(
         root,
@@ -35306,7 +35846,6 @@ function Movement:TweenTo(targetCFrame, speed, shouldStop, dynamicTargetFn)
     tween:Play()
 
     local retargeted = false
-    local deadline = os.clock() + duration + 1.5
     while not finished and os.clock() < deadline do
         if myToken ~= self._token or Runtime.Destroyed then
             break
@@ -35340,16 +35879,27 @@ end
 local Discovery = {
     LastScanAt = 0,
     LastScanDurationMs = 0,
+    LastScanObjectsProcessed = 0,
     LastScanState = "Idle",
     LastScanSummary = "Not Scanned",
     IsScanning = false,
-    MaxTrackedDrops = 180,
-    MaxPendingAdds = 400,
+    MaxTrackedEnemies = Compat.IsMobile() and 140 or 250,
+    MaxTrackedBosses = 40,
+    MaxTrackedNpcs = 120,
+    MaxTrackedQuestActors = 80,
+    MaxTrackedUnknown = 60,
+    MaxTrackedChests = 120,
+    MaxTrackedDrops = Compat.IsMobile() and 80 or 180,
+    MaxPendingAdds = Compat.IsMobile() and 250 or 400,
     Enemies = {},
     Bosses = {},
     Npcs = {},
+    QuestActors = {},
+    UnknownHumanoids = {},
     Fruits = {},
+    DecorFruits = 0,
     Chests = {},
+    QuestCrates = {},
     Drops = {},
     Islands = {},
     Remotes = {},
@@ -35363,6 +35913,7 @@ local Discovery = {
     InventoryItems = {},
     SessionLootLog = {},
     _lastBossDefeat = nil,
+    _lastQuestReadAt = 0,
     _watchersBound = false,
     _statWatchersBound = false,
     _statRefreshScheduled = false,
@@ -35377,17 +35928,63 @@ local Discovery = {
     _pendingRemoves = {},
     _seenFruits = setmetatable({}, { __mode = "k" }),
     _seenChests = setmetatable({}, { __mode = "k" }),
+    _seenQuestCrates = setmetatable({}, { __mode = "k" }),
     _seenDrops = setmetatable({}, { __mode = "k" }),
     _seenNpcs = setmetatable({}, { __mode = "k" }),
+    _seenUnknown = setmetatable({}, { __mode = "k" }),
     _seenHumanoids = setmetatable({}, { __mode = "k" }),
 }
+
+function Discovery:GetLimits()
+    local mobilePerf = State and State.MobilePerfMode == true
+    return {
+        MaxEnemies = mobilePerf and 100 or self.MaxTrackedEnemies,
+        MaxBosses = self.MaxTrackedBosses,
+        MaxNpcs = mobilePerf and 90 or self.MaxTrackedNpcs,
+        MaxQuestActors = mobilePerf and 60 or self.MaxTrackedQuestActors,
+        MaxUnknown = mobilePerf and 40 or self.MaxTrackedUnknown,
+        MaxChests = mobilePerf and 80 or self.MaxTrackedChests,
+        MaxDrops = mobilePerf and 60 or self.MaxTrackedDrops,
+        MaxPendingAdds = mobilePerf and 200 or self.MaxPendingAdds,
+        BatchSize = mobilePerf and math.min(State.ScanBatchSize or 150, 150) or math.max(State.ScanBatchSize or (Compat.IsMobile() and 200 or 400), 50),
+        SliceBudgetSec = mobilePerf and 0.0025 or (Compat.IsMobile() and 0.003 or 0.004),
+    }
+end
 
 function Discovery:OnUpdated(fn)
     table.insert(self._updateListeners, fn)
 end
 
 function Discovery:GetTotalTrackedCount()
-    return #self.Enemies + #self.Bosses + #self.Npcs + #self.Fruits + #self.Chests + #self.Drops + #self.Islands + #self.Remotes + #self.Prompts + #self.Clicks
+    return #self.Enemies + #self.Bosses + #self.Npcs + #self.QuestActors
+        + #self.Fruits + #self.Chests + #self.QuestCrates + #self.Drops
+        + #self.Islands + #self.Remotes + #self.Prompts + #self.Clicks
+end
+
+function Discovery:PruneStaleCache(emitUpdate)
+    local removed = 0
+    local function pruneTracked(entries, getInst)
+        for i = #entries, 1, -1 do
+            local inst = getInst(entries[i])
+            if not inst or not inst.Parent then
+                table.remove(entries, i)
+                removed += 1
+            end
+        end
+    end
+    pruneTracked(self.Enemies, function(x) return (x.Model and x.Humanoid and x.Humanoid.Health > 0) and x.Model or nil end)
+    pruneTracked(self.Bosses, function(x) return (x.Model and x.Humanoid and x.Humanoid.Health > 0) and x.Model or nil end)
+    pruneTracked(self.Npcs, function(x) return x.Instance end)
+    pruneTracked(self.QuestActors, function(x) return x.Instance end)
+    pruneTracked(self.UnknownHumanoids, function(x) return x.Instance end)
+    pruneTracked(self.Fruits, function(x) return x.Instance end)
+    pruneTracked(self.Chests, function(x) return x.Instance end)
+    pruneTracked(self.QuestCrates, function(x) return x.Instance end)
+    pruneTracked(self.Drops, function(x) return x.Instance end)
+    if removed > 0 and emitUpdate then
+        self:_emitUpdated()
+    end
+    return removed
 end
 
 function Discovery:CancelScan()
@@ -35407,15 +36004,10 @@ function Discovery:ClearTemporaryCache()
     self._updateScheduled = false
     self._statRefreshScheduled = false
     self._lastBossDefeat = nil
+    self._lastQuestReadAt = 0
     table.clear(self._pendingAdds)
     table.clear(self._pendingRemoves)
-    self:PruneList(self.Enemies, function(x) return (x.Model and x.Humanoid and x.Humanoid.Health > 0) and x.Model or nil end)
-    self:PruneList(self.Bosses, function(x) return (x.Model and x.Humanoid and x.Humanoid.Health > 0) and x.Model or nil end)
-    self:PruneList(self.Npcs, function(x) return x.Instance end)
-    self:PruneList(self.Fruits, function(x) return x.Instance end)
-    self:PruneList(self.Chests, function(x) return x.Instance end)
-    self:PruneList(self.Drops, function(x) return x.Instance end)
-    self:_emitUpdated()
+    self:PruneStaleCache(true)
 end
 
 function Discovery:_emitUpdated()
@@ -35451,14 +36043,71 @@ end
 
 local BOSS_KEYWORDS = { "boss", "king", "emperor", "admiral", "lord", "titan", "raid", "captain", "chief", "reaper", "pharaoh", "colossus", "forgemaster", "sea beast", "black beard", "wandering soul" }
 local NPC_EXPLICIT_KEYWORDS = { "quest", "giver", "npc", "dealer", "seller", "shop", "blacksmith", "shipwright", "banker", "pawnbroker", "gacha", "trainer", "master", "monk", "traveler" }
+local QUEST_ACTOR_KEYWORDS = { "quest", "giver", "story", "dialog", "dialogue", "guide", "tutor", "mission", "objective" }
 local NPC_PARENT_HINTS = { "npc", "npcs", "quest", "quests", "shop", "shops", "vendors", "dialogue" }
-local ENEMY_PARENT_HINTS = { "enemy", "enemies", "mob", "mobs", "monster", "monsters", "bandit", "pirate" }
+local ENEMY_PARENT_HINTS = { "enemy", "enemies", "enemys", "mob", "mobs", "monster", "monsters" }
 local FRUIT_KEYWORDS = { "fruit", "devil", "blox" }
-local CHEST_KEYWORDS = { "chest", "treasure", "crate" }
+local CHEST_KEYWORDS = { "chest", "treasure" }
+local QUEST_CRATE_KEYWORDS = { "crate", "cargo", "delivery", "package", "supply", "supplies", "objective", "marker", "waypoint", "questbox", "task", "bundle" }
+local CHEST_EXCLUDE_KEYWORDS = { "chestplate", "torso", "ribcage", "armor", "dummy" }
 local DROP_KEYWORDS = { "drop", "material", "ore", "scrap", "shard", "core", "essence", "fragment", "gem", "bone", "wood", "leather", "powder", "fang", "scale", "pearl", "coin", "orb", "loot" }
-local DROP_PARENT_HINTS = { "drop", "drops", "loot", "material", "materials", "items", "pickups" }
-local ISLAND_KEYWORDS = { "island", "isle", "town", "village", "castle", "fortress", "kingdom", "marine", "pirate", "arena", "harbor", "port", "jungle", "desert", "snow", "mountain", "temple", "sea", "bastion", "dunes", "park", "prison", "windhaven", "neruvia", "vulcan", "shipwreck", "fleet" }
+local DROP_PARENT_HINTS = { "drop", "drops", "droppedtools", "loot", "material", "materials", "pickups" }
+local ISLAND_KEYWORDS = { "island", "isle", "town", "village", "castle", "fortress", "kingdom", "marine", "pirate", "arena", "harbor", "port", "jungle", "desert", "snow", "mountain", "temple", "bastion", "dunes", "park", "prison", "windhaven", "neruvia", "vulcan", "shipwreck", "fleet", "solmar", "forbidden", "valoria", "rustfall", "skull", "circus", "frost" }
+local ISLAND_CONTAINER_FOLDERS = { map = true, areas = true, islands = true, zones = true, regions = true, locations = true, world = true, sea = true }
+local ISLAND_EXCLUDE_KEYWORDS = { "ambient", "sound", "sounds", "audio", "music", "sfx", "vfx", "effect", "effects", "particle", "particles", "light", "lighting", "sky", "cloud", "weather", "water", "ignore", "camera", "barrier", "border", "decor", "prop", "props", "playability", "enemys", "droppedtools" }
 local LEVEL_STAT_NAMES = { level = true, lvl = true, playerlevel = true }
+local IMMORTAL_HP_THRESHOLD = 5000000
+
+local function getWorkspaceContext(inst)
+    local ctx = {
+        inPlayerChar = false,
+        inIgnoreList = false,
+        inNpcFolder = false,
+        inEnemyFolder = false,
+        inPlayability = false,
+        inBossFolder = false,
+        inDroppedTools = false,
+        inChestFolder = false,
+        inQuestFolder = false,
+        inMapFolder = false,
+        inSoundOrFxFolder = false,
+    }
+    local cur = inst
+    while cur and cur ~= Workspace and cur ~= game do
+        if cur:IsA("Model") and isPlayerCharacter(cur) then
+            ctx.inPlayerChar = true
+            break
+        end
+        if cur:IsA("Backpack") or cur:IsA("PlayerGui") or cur:IsA("StarterPack") then
+            ctx.inPlayerChar = true
+            break
+        end
+        local low = string.lower(cur.Name)
+        if low == "ignorelist" or low == "debris" or low == "vfx" or low == "fx" then
+            ctx.inIgnoreList = true
+        elseif low == "npcs" or low == "npc" or low == "questgivers" or low == "shops" or low == "vendors" or low == "dialogue" then
+            ctx.inNpcFolder = true
+        elseif low == "enemys" or low == "enemies" or low == "mobs" or low == "mob" or low == "monsters" then
+            ctx.inEnemyFolder = true
+        elseif low == "playability" then
+            ctx.inPlayability = true
+        elseif low == "bosses" or low == "boss" or low == "raidbosses" then
+            ctx.inBossFolder = true
+        elseif low == "droppedtools" or low == "spawnedfruits" or low == "drops" or low == "loot" then
+            ctx.inDroppedTools = true
+        elseif low == "chests" or low == "treasurechests" then
+            ctx.inChestFolder = true
+        elseif low == "quest" or low == "quests" or low == "objectives" or low == "missions" then
+            ctx.inQuestFolder = true
+        elseif low == "map" or low == "areas" or low == "islands" then
+            ctx.inMapFolder = true
+        elseif low == "ambientsounds" or low == "sounds" or low == "audio" or low == "music" or low == "effects" or low == "sfx" then
+            ctx.inSoundOrFxFolder = true
+        end
+        cur = cur.Parent
+    end
+    return ctx
+end
 
 local function findPrimaryBasePart(inst)
     if inst:IsA("BasePart") then
@@ -35473,54 +36122,115 @@ local function findPrimaryBasePart(inst)
     return inst:FindFirstChildWhichIsA("BasePart", true)
 end
 
-local function resolveFruitTarget(inst)
+local function resolveFruitTarget(inst, ctx)
     if typeof(inst) ~= "Instance" or not inst.Parent then
-        return nil
+        return nil, false
     end
+    ctx = ctx or getWorkspaceContext(inst)
+    if ctx.inPlayerChar or ctx.inSoundOrFxFolder then
+        return nil, false
+    end
+    if ctx.inIgnoreList or ctx.inNpcFolder then
+        if hasKeyword(inst.Name, FRUIT_KEYWORDS) then
+            return nil, true
+        end
+        return nil, false
+    end
+
     local ancestorTool = inst:IsA("Tool") and inst or inst:FindFirstAncestorOfClass("Tool")
     if ancestorTool then
+        local toolCtx = (ancestorTool == inst) and ctx or getWorkspaceContext(ancestorTool)
+        if toolCtx.inPlayerChar or toolCtx.inIgnoreList or toolCtx.inNpcFolder then
+            return nil, false
+        end
+        local toolOwnerModel = ancestorTool:FindFirstAncestorOfClass("Model")
+        if toolOwnerModel and toolOwnerModel:FindFirstChildOfClass("Humanoid") then
+            return nil, false
+        end
         local handle = ancestorTool:FindFirstChild("Handle")
         if handle and handle:IsA("BasePart") then
-            if hasKeyword(ancestorTool.Name, FRUIT_KEYWORDS) or ancestorTool.Parent == Workspace or (ancestorTool.Parent and hasKeyword(ancestorTool.Parent.Name, FRUIT_KEYWORDS)) then
-                return ancestorTool
+            if toolCtx.inDroppedTools or hasKeyword(ancestorTool.Name, FRUIT_KEYWORDS) or ancestorTool.Parent == Workspace or ancestorTool.Parent.Name == "Playability" then
+                if hasKeyword(ancestorTool.Name, FRUIT_KEYWORDS) or toolCtx.inDroppedTools then
+                    return ancestorTool, false
+                end
             end
         end
-        return nil
+        return nil, false
     end
+
     local target = inst
     if inst:IsA("BasePart") and inst.Parent and inst.Parent:IsA("Model") and not inst.Parent:FindFirstChildOfClass("Humanoid") then
-        target = inst.Parent
-    end
-    if target:IsA("Model") or target:IsA("BasePart") then
-        if hasKeyword(target.Name, FRUIT_KEYWORDS) or (target.Parent and hasKeyword(target.Parent.Name, { "fruit", "fruits", "spawnedfruits" })) then
-            if target:FindFirstChildWhichIsA("TouchTransmitter", true) or target:FindFirstChildWhichIsA("ProximityPrompt", true) or target:FindFirstChild("Handle") then
-                return target
-            end
+        if hasKeyword(inst.Parent.Name, FRUIT_KEYWORDS) then
+            target = inst.Parent
         end
     end
-    return nil
+    if target:IsA("Model") or target:IsA("BasePart") then
+        if ctx.inMapFolder and not ctx.inDroppedTools then
+            if hasKeyword(target.Name, FRUIT_KEYWORDS) then
+                return nil, true
+            end
+            return nil, false
+        end
+        if hasKeyword(target.Name, FRUIT_KEYWORDS) or (target.Parent and hasKeyword(target.Parent.Name, { "fruit", "fruits", "spawnedfruits" })) then
+            if target:FindFirstChildWhichIsA("TouchTransmitter", true) or target:FindFirstChildWhichIsA("ProximityPrompt", true) or target:FindFirstChildWhichIsA("ClickDetector", true) then
+                return target, false
+            end
+            return nil, true
+        end
+    end
+    return nil, false
 end
 
-local function resolveChestTarget(inst)
+local function resolveChestTarget(inst, ctx)
     if typeof(inst) ~= "Instance" or not inst.Parent then
-        return nil
+        return nil, nil
     end
+    ctx = ctx or getWorkspaceContext(inst)
+    if ctx.inPlayerChar or ctx.inSoundOrFxFolder then
+        return nil, nil
+    end
+
     local target = inst
-    if inst:IsA("BasePart") and inst.Parent and inst.Parent:IsA("Model") and hasKeyword(inst.Parent.Name, CHEST_KEYWORDS) then
-        target = inst.Parent
+    if inst:IsA("BasePart") and inst.Parent and inst.Parent:IsA("Model") and not inst.Parent:FindFirstChildOfClass("Humanoid") then
+        local pName = inst.Parent.Name
+        if hasKeyword(pName, CHEST_KEYWORDS) or hasKeyword(pName, QUEST_CRATE_KEYWORDS) then
+            target = inst.Parent
+        end
     end
     if not (target:IsA("Model") or target:IsA("BasePart")) then
-        return nil
+        return nil, nil
     end
+    if hasKeyword(target.Name, CHEST_EXCLUDE_KEYWORDS) then
+        return nil, nil
+    end
+
+    local isQuestCrate = hasKeyword(target.Name, QUEST_CRATE_KEYWORDS) or ctx.inQuestFolder
     local nameMatch = hasKeyword(target.Name, CHEST_KEYWORDS)
-    local parentMatch = target.Parent ~= Workspace and target.Parent ~= nil and hasKeyword(target.Parent.Name, CHEST_KEYWORDS)
+    local parentMatch = ctx.inChestFolder
+
+    if isQuestCrate and (nameMatch or hasKeyword(target.Name, QUEST_CRATE_KEYWORDS) or ctx.inQuestFolder) then
+        if findPrimaryBasePart(target) then
+            return target, "QuestCrate"
+        end
+        return nil, nil
+    end
+
     if not (nameMatch or parentMatch) then
-        return nil
+        return nil, nil
+    end
+    if ctx.inIgnoreList and not (target:FindFirstChildWhichIsA("ProximityPrompt", true) or target:FindFirstChildWhichIsA("ClickDetector", true) or target:FindFirstChildWhichIsA("TouchTransmitter", true)) then
+        return nil, nil
+    end
+    local hasInteract = target:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+        or target:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+        or target:FindFirstChildWhichIsA("TouchTransmitter", true) ~= nil
+    if not (hasInteract or ctx.inChestFolder or ctx.inPlayability) then
+        return nil, nil
     end
     if findPrimaryBasePart(target) then
-        return target
+        return target, "Chest"
     end
-    return nil
+    return nil, nil
 end
 
 local function isChestCollectible(chest)
@@ -35561,16 +36271,25 @@ local function activateWorldTarget(targetInst, rootPart)
     return false, nil
 end
 
-local function resolveDropTarget(inst)
+local function resolveDropTarget(inst, ctx, skipFruitChest)
     if typeof(inst) ~= "Instance" or not inst.Parent then
         return nil
     end
-    if resolveFruitTarget(inst) or resolveChestTarget(inst) then
+    ctx = ctx or getWorkspaceContext(inst)
+    if ctx.inPlayerChar or ctx.inIgnoreList or ctx.inNpcFolder or ctx.inSoundOrFxFolder then
         return nil
     end
+    if not skipFruitChest then
+        if resolveFruitTarget(inst, ctx) or resolveChestTarget(inst, ctx) then
+            return nil
+        end
+    end
+
     local target = inst
     if inst:IsA("BasePart") and inst.Parent and inst.Parent:IsA("Model") and not inst.Parent:FindFirstChildOfClass("Humanoid") then
-        target = inst.Parent
+        if ctx.inDroppedTools or hasKeyword(inst.Parent.Name, DROP_KEYWORDS) then
+            target = inst.Parent
+        end
     end
     if target:IsA("Model") and (target:FindFirstChildOfClass("Humanoid") or isPlayerCharacter(target)) then
         return nil
@@ -35582,18 +36301,24 @@ local function resolveDropTarget(inst)
     if not (target:IsA("Model") or target:IsA("BasePart") or target:IsA("Tool")) then
         return nil
     end
-    local parentName = target.Parent and target.Parent.Name or ""
-    local nameMatch = hasKeyword(target.Name, DROP_KEYWORDS)
-    local parentMatch = target.Parent ~= Workspace and hasKeyword(parentName, DROP_PARENT_HINTS)
+
     local isLooseTool = target:IsA("Tool") and not Players:GetPlayerFromCharacter(target.Parent) and not target:FindFirstAncestorOfClass("Backpack")
-    if nameMatch or parentMatch or isLooseTool then
-        local hasInteract = target:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
-            or target:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
-            or target:FindFirstChildWhichIsA("TouchTransmitter", true) ~= nil
-            or isLooseTool
-        if hasInteract and findPrimaryBasePart(target) then
+    local nameMatch = hasKeyword(target.Name, DROP_KEYWORDS)
+    if not (isLooseTool or ctx.inDroppedTools or nameMatch) then
+        return nil
+    end
+    if isLooseTool and (ctx.inDroppedTools or target.Parent == Workspace or ctx.inPlayability) then
+        if findPrimaryBasePart(target) then
             return target
         end
+        return nil
+    end
+
+    local hasInteract = target:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+        or target:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+        or target:FindFirstChildWhichIsA("TouchTransmitter", true) ~= nil
+    if hasInteract and findPrimaryBasePart(target) then
+        return target
     end
     return nil
 end
@@ -35625,22 +36350,86 @@ function Discovery:_emitBossEvent(eventKind, bossName, model)
 end
 
 function Discovery:UpdateCurrentIsland()
+    local attrLoc = nil
+    local attrSource = nil
+    for _, attrKey in ipairs({ "CurrentLocation", "Location", "CurrentIsland", "Island", "Area", "Zone" }) do
+        local v = LocalPlayer:GetAttribute(attrKey)
+        if type(v) == "string" and v:match("%S") then
+            attrLoc = v
+            attrSource = "Attr." .. attrKey
+            break
+        end
+    end
+    if not attrLoc then
+        local char = CharacterUtil.GetCharacter()
+        if char then
+            for _, attrKey in ipairs({ "CurrentLocation", "Location", "Area" }) do
+                local v = char:GetAttribute(attrKey)
+                if type(v) == "string" and v:match("%S") then
+                    attrLoc = v
+                    attrSource = "CharAttr." .. attrKey
+                    break
+                end
+            end
+        end
+    end
+    if not attrLoc then
+        for _, st in ipairs(self.Stats) do
+            local low = string.lower(tostring(st.Name))
+            if (low == "currentlocation" or low == "location" or low == "island" or low == "area") and type(st.Value) == "string" and st.Value:match("%S") then
+                attrLoc = st.Value
+                attrSource = st.Source .. "." .. st.Name
+                break
+            end
+        end
+    end
+    State.AttributeLocation = attrLoc
+
     local root = CharacterUtil.GetRoot()
+    local bestName, bestDist = nil, math.huge
+    if root and #self.Islands > 0 then
+        for _, isl in ipairs(self.Islands) do
+            local d = (isl.CFrame.Position - root.Position).Magnitude
+            if d < bestDist then
+                bestDist = d
+                bestName = isl.Name
+            end
+        end
+    end
+    if bestName and bestDist <= 1500 then
+        State.ProximityIsland = ("%s (%.0fm)"):format(bestName, bestDist)
+    else
+        State.ProximityIsland = nil
+    end
+
+    if attrLoc then
+        State.CurrentIslandName = attrLoc
+        if bestName and bestDist <= 1500 then
+            if ProgressionDB.NameMatches(attrLoc, { bestName }) then
+                State.IslandConflict = nil
+                State.CurrentIsland = ("%s (%.0fm)"):format(attrLoc, bestDist)
+                VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s' matches Prox='%s'"):format(attrSource or "Attr", attrLoc, bestName))
+            else
+                State.IslandConflict = ("%s='%s' vs Prox='%s' (%.0fm)"):format(attrSource or "Attr", attrLoc, bestName, bestDist)
+                State.CurrentIsland = attrLoc .. " [Conflict]"
+                VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", State.IslandConflict)
+            end
+        else
+            State.IslandConflict = nil
+            State.CurrentIsland = attrLoc .. " [Attr]"
+            VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s'"):format(attrSource or "Attr", attrLoc))
+        end
+        return
+    end
+
+    State.IslandConflict = nil
     if not root or #self.Islands == 0 then
         State.CurrentIsland = "Unknown"
         State.CurrentIslandName = nil
         VerifyRegistry:Set("CurrentIsland", "UNVERIFIED", #self.Islands == 0 and "No islands discovered" or "Character unspawned")
         return
     end
-    local bestName, bestDist = nil, math.huge
-    for _, isl in ipairs(self.Islands) do
-        local d = (isl.CFrame.Position - root.Position).Magnitude
-        if d < bestDist then
-            bestDist = d
-            bestName = isl.Name
-        end
-    end
-    if bestName and bestDist <= 1200 then
+    if bestName and bestDist <= 1500 then
         State.CurrentIslandName = bestName
         State.CurrentIsland = ("%s (%.0fm)"):format(bestName, bestDist)
         VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", "Proximity: " .. bestName)
@@ -35651,13 +36440,24 @@ function Discovery:UpdateCurrentIsland()
     end
 end
 
-function Discovery:RefreshQuestStatus()
-    -- Strictly read-only inspection; never clicks GUI buttons or invokes remotes
+function Discovery:RefreshQuestStatus(force)
+    -- Strictly read-only inspection; throttled to avoid repeated synchronous descendant scans
+    local now = os.clock()
+    if not force and (now - (self._lastQuestReadAt or 0)) < 1.5 then
+        return State.QuestActiveName
+    end
+    self._lastQuestReadAt = now
+
     local questFound = nil
     for _, folderName in ipairs({ "Quest", "Quests", "ActiveQuest", "QuestData", "Data" }) do
         local container = LocalPlayer:FindFirstChild(folderName)
         if container then
+            local checked = 0
             for _, child in ipairs(container:GetDescendants()) do
+                checked += 1
+                if checked > 120 then
+                    break
+                end
                 if child:IsA("StringValue") and hasKeyword(child.Name, { "quest", "target", "mob" }) and child.Value ~= "" then
                     questFound = child.Name .. ": " .. child.Value
                     break
@@ -35674,7 +36474,12 @@ function Discovery:RefreshQuestStatus()
         if pgui then
             for _, gui in ipairs(pgui:GetChildren()) do
                 if gui:IsA("ScreenGui") and gui.Enabled and hasKeyword(gui.Name, { "quest" }) then
+                    local checked = 0
                     for _, desc in ipairs(gui:GetDescendants()) do
+                        checked += 1
+                        if checked > 120 then
+                            break
+                        end
                         if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 2 and #desc.Text <= 80 then
                             questFound = desc.Text
                             break
@@ -35697,6 +36502,7 @@ function Discovery:RefreshQuestStatus()
         State.QuestStatus = "Unverified (No Quest Data)"
         VerifyRegistry:Set("QuestSystem", "UNVERIFIED", "Quest UI/Remote unverified")
     end
+    return State.QuestActiveName
 end
 
 function Discovery:_extractPlayerLevel()
@@ -35952,7 +36758,38 @@ function Discovery:BindStatWatchers()
     end))
 end
 
-function Discovery:_classifyHumanoid(model, hum)
+local FAST_IGNORE_CLASSES = {
+    ParticleEmitter = true,
+    Trail = true,
+    Beam = true,
+    Sparkles = true,
+    Fire = true,
+    Smoke = true,
+    Explosion = true,
+    Sound = true,
+    Highlight = true,
+    Animator = true,
+    Animation = true,
+    Attachment = true,
+    Weld = true,
+    WeldConstraint = true,
+    Motor6D = true,
+    Snap = true,
+    Decal = true,
+    Texture = true,
+    ForceField = true,
+    PointLight = true,
+    SpotLight = true,
+    SurfaceLight = true,
+    NumberValue = true,
+    BoolValue = true,
+    IntValue = true,
+    StringValue = true,
+    Vector3Value = true,
+    CFrameValue = true,
+}
+
+function Discovery:_classifyHumanoid(model, hum, ctx)
     if not model or not model:IsA("Model") or not hum or not hum:IsA("Humanoid") or isPlayerCharacter(model) then
         return nil, nil
     end
@@ -35960,19 +36797,36 @@ function Discovery:_classifyHumanoid(model, hum)
     if not root or not root:IsA("BasePart") then
         return nil, nil
     end
+    ctx = ctx or getWorkspaceContext(model)
+    if ctx.inPlayerChar or ctx.inSoundOrFxFolder then
+        return nil, nil
+    end
+
     local parentName = model.Parent and model.Parent.Name or ""
-    local inEnemyFolder = hasKeyword(parentName, ENEMY_PARENT_HINTS)
     local hasPrompt = model:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
     local hasClick = model:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
-    local looksBoss = hum.MaxHealth >= 5000 or hasKeyword(model.Name, BOSS_KEYWORDS) or hasKeyword(parentName, { "boss" })
-    local explicitNpc = hasPrompt or hasClick or ((not inEnemyFolder) and (hasKeyword(model.Name, NPC_EXPLICIT_KEYWORDS) or hasKeyword(parentName, NPC_PARENT_HINTS)))
+    local inInteractiveContainer = ctx.inNpcFolder or ctx.inIgnoreList
+    local inCombatContainer = (ctx.inEnemyFolder or ctx.inBossFolder) and not inInteractiveContainer
+    local isQuestActor = (hasKeyword(model.Name, QUEST_ACTOR_KEYWORDS) or ctx.inQuestFolder) and not inCombatContainer
+    local isKnownBoss = ProgressionDB and ProgressionDB.IsKnownBossName and ProgressionDB.IsKnownBossName(model.Name)
+    local isKnownMob = ProgressionDB and ProgressionDB.IsKnownMobName and ProgressionDB.IsKnownMobName(model.Name)
+    local explicitNpc = hasPrompt or hasClick or inInteractiveContainer or ((not inCombatContainer) and not isKnownBoss and not isKnownMob and (hasKeyword(model.Name, NPC_EXPLICIT_KEYWORDS) or hasKeyword(parentName, NPC_PARENT_HINTS)))
+    local maxHp = tonumber(hum.MaxHealth) or 0
+    local isImmortalHp = maxHp >= IMMORTAL_HP_THRESHOLD
 
-    if explicitNpc and not looksBoss then
+    if isQuestActor then
+        return "QuestActor", root
+    elseif explicitNpc and not inCombatContainer then
         return "Npc", root
-    elseif looksBoss then
+    elseif isImmortalHp and not (ctx.inBossFolder or isKnownBoss) then
+        -- Guard against indestructible props/statues/dummies with MaxHP >= 5,000,000 masquerading as bosses
+        return "Unknown", root
+    elseif ctx.inBossFolder or isKnownBoss or hasKeyword(model.Name, BOSS_KEYWORDS) or hasKeyword(parentName, { "boss" }) then
         return "Boss", root
-    else
+    elseif ctx.inEnemyFolder or ctx.inPlayability or isKnownMob then
         return "Enemy", root
+    else
+        return "Unknown", root
     end
 end
 
@@ -36037,15 +36891,18 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
     local scanStart = os.clock()
 
     local okScan, scanResult = pcall(function()
-        local batchSize = math.max(State.ScanBatchSize or 400, 50)
-        local timeBudgetSec = 0.004
+        local limits = self:GetLimits()
+        local batchSize = limits.BatchSize
+        local timeBudgetSec = limits.SliceBudgetSec
         local sliceStart = os.clock()
         local canYield = type(coroutine.isyieldable) ~= "function" or coroutine.isyieldable()
 
-        local nextEnemies, nextBosses, nextNpcs = {}, {}, {}
-        local nextFruits, nextChests, nextDrops, nextIslands = {}, {}, {}, {}
+        local nextEnemies, nextBosses, nextNpcs, nextQuestActors, nextUnknown = {}, {}, {}, {}, {}
+        local nextFruits, nextChests, nextQuestCrates, nextDrops, nextIslands = {}, {}, {}, {}, {}
         local nextPrompts, nextClicks, nextInteractives = {}, {}, {}
-        local seenNpc, seenChest, seenFruit, seenDrop, seenIsland, seenMob = {}, {}, {}, {}, {}, {}
+        local seenNpc, seenChest, seenQuestCrate, seenFruit, seenDrop, seenIsland, seenMob, seenUnknown = {}, {}, {}, {}, {}, {}, {}, {}
+        local decorFruits = 0
+        local processedObjects = 0
 
         local wsDesc = Workspace:GetDescendants()
         local totalWs = #wsDesc
@@ -36054,65 +36911,97 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                 return false
             end
 
-            if desc:IsA("Humanoid") then
-                local model = desc.Parent
-                local kind, root = self:_classifyHumanoid(model, desc)
-                if kind == "Npc" and not seenNpc[model] then
-                    seenNpc[model] = true
-                    table.insert(nextNpcs, { Name = model.Name, Instance = model, Position = root.Position })
-                elseif kind == "Boss" and not seenMob[model] then
-                    seenMob[model] = true
-                    table.insert(nextBosses, { Name = model.Name, Model = model, Humanoid = desc, Root = root })
-                elseif kind == "Enemy" and desc.Health > 0 and not seenMob[model] then
-                    seenMob[model] = true
-                    table.insert(nextEnemies, { Name = model.Name, Model = model, Humanoid = desc, Root = root })
-                end
-            elseif desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") then
-                if desc:IsA("ProximityPrompt") then
-                    local info = ("Action='%s' | Obj='%s' | Dist=%.0f | En=%s"):format(
-                        tostring(desc.ActionText or ""),
-                        tostring(desc.ObjectText or ""),
-                        tonumber(desc.MaxActivationDistance) or 0,
-                        tostring(desc.Enabled)
-                    )
-                    table.insert(nextPrompts, { Info = info, Path = desc:GetFullName() })
-                    table.insert(nextInteractives, { Type = "ProximityPrompt", Info = info, Path = desc:GetFullName() })
-                else
-                    local info = ("MaxDist=%.0f"):format(tonumber(desc.MaxActivationDistance) or 0)
-                    table.insert(nextClicks, { Info = info, Path = desc:GetFullName() })
-                    table.insert(nextInteractives, { Type = "ClickDetector", Info = info, Path = desc:GetFullName() })
-                end
-                local host = desc.Parent
-                if host and host:IsA("BasePart") and host.Parent and host.Parent:IsA("Model") then
-                    host = host.Parent
-                end
-                if host and not seenNpc[host] and not (host:IsA("Model") and isPlayerCharacter(host)) and not resolveChestTarget(host) and not resolveFruitTarget(host) then
-                    local pos = CharacterUtil.GetInstancePosition(host)
-                    if pos then
-                        seenNpc[host] = true
-                        table.insert(nextNpcs, { Name = host.Name, Instance = host, Position = pos })
-                    end
-                end
-            elseif desc:IsA("Model") or desc:IsA("BasePart") or desc:IsA("Tool") then
-                local fruitTarget = resolveFruitTarget(desc)
-                if fruitTarget and not seenFruit[fruitTarget] then
-                    seenFruit[fruitTarget] = true
-                    table.insert(nextFruits, { Name = fruitTarget.Name, Instance = fruitTarget })
-                else
-                    local chestTarget = resolveChestTarget(desc)
-                    if chestTarget and not seenChest[chestTarget] then
-                        local base = findPrimaryBasePart(chestTarget)
-                        if base then
-                            seenChest[chestTarget] = true
-                            table.insert(nextChests, { Name = chestTarget.Name, Instance = chestTarget, BasePart = base })
+            processedObjects += 1
+            if not FAST_IGNORE_CLASSES[desc.ClassName] then
+                local ctx = getWorkspaceContext(desc)
+                if not ctx.inPlayerChar and not ctx.inSoundOrFxFolder then
+                    if desc:IsA("Humanoid") then
+                        local model = desc.Parent
+                        local kind, root = self:_classifyHumanoid(model, desc, ctx)
+                        if kind == "QuestActor" and not seenNpc[model] and #nextQuestActors < limits.MaxQuestActors then
+                            seenNpc[model] = true
+                            table.insert(nextQuestActors, { Name = model.Name, Instance = model, Position = root.Position, Kind = "QuestActor" })
+                        elseif kind == "Npc" and not seenNpc[model] and #nextNpcs < limits.MaxNpcs then
+                            seenNpc[model] = true
+                            table.insert(nextNpcs, { Name = model.Name, Instance = model, Position = root.Position, Kind = "Npc" })
+                        elseif kind == "Boss" and not seenMob[model] and #nextBosses < limits.MaxBosses then
+                            seenMob[model] = true
+                            table.insert(nextBosses, { Name = model.Name, Model = model, Humanoid = desc, Root = root, Kind = "Boss" })
+                        elseif kind == "Enemy" and desc.Health > 0 and not seenMob[model] and #nextEnemies < limits.MaxEnemies then
+                            seenMob[model] = true
+                            table.insert(nextEnemies, { Name = model.Name, Model = model, Humanoid = desc, Root = root, Kind = "Enemy" })
+                        elseif kind == "Unknown" and not seenUnknown[model] and #nextUnknown < limits.MaxUnknown then
+                            seenUnknown[model] = true
+                            table.insert(nextUnknown, { Name = model.Name, Instance = model, MaxHealth = math.floor(tonumber(desc.MaxHealth) or 0) })
                         end
-                    elseif #nextDrops < (self.MaxTrackedDrops or 180) then
-                        local dropTarget = resolveDropTarget(desc)
-                        if dropTarget and not seenDrop[dropTarget] then
-                            local base = findPrimaryBasePart(dropTarget)
-                            if base then
-                                seenDrop[dropTarget] = true
-                                table.insert(nextDrops, { Name = dropTarget.Name, Instance = dropTarget, BasePart = base })
+                    elseif desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") then
+                        if desc:IsA("ProximityPrompt") then
+                            if #nextPrompts < (self.MaxTrackedPrompts or 150) then
+                                local info = ("Action='%s' | Obj='%s' | Dist=%.0f | En=%s"):format(
+                                    tostring(desc.ActionText or ""),
+                                    tostring(desc.ObjectText or ""),
+                                    tonumber(desc.MaxActivationDistance) or 0,
+                                    tostring(desc.Enabled)
+                                )
+                                table.insert(nextPrompts, { Info = info, Path = desc:GetFullName() })
+                                if #nextInteractives < (self.MaxTrackedInteractives or 200) then
+                                    table.insert(nextInteractives, { Type = "ProximityPrompt", Info = info, Path = desc:GetFullName() })
+                                end
+                            end
+                        else
+                            if #nextClicks < (self.MaxTrackedClicks or 150) then
+                                local info = ("MaxDist=%.0f"):format(tonumber(desc.MaxActivationDistance) or 0)
+                                table.insert(nextClicks, { Info = info, Path = desc:GetFullName() })
+                                if #nextInteractives < (self.MaxTrackedInteractives or 200) then
+                                    table.insert(nextInteractives, { Type = "ClickDetector", Info = info, Path = desc:GetFullName() })
+                                end
+                            end
+                        end
+                        local host = desc.Parent
+                        if host and host:IsA("BasePart") and host.Parent and host.Parent:IsA("Model") then
+                            host = host.Parent
+                        end
+                        if host and not seenNpc[host] and not seenMob[host] and not (host:IsA("Model") and isPlayerCharacter(host)) then
+                            local hostCtx = (host == desc.Parent and ctx) or getWorkspaceContext(host)
+                            if not hostCtx.inPlayerChar and not hostCtx.inSoundOrFxFolder and not resolveChestTarget(host, hostCtx) and not resolveFruitTarget(host, hostCtx) then
+                                local pos = CharacterUtil.GetInstancePosition(host)
+                                if pos then
+                                    seenNpc[host] = true
+                                    if (hasKeyword(host.Name, QUEST_ACTOR_KEYWORDS) or hostCtx.inQuestFolder) and #nextQuestActors < limits.MaxQuestActors then
+                                        table.insert(nextQuestActors, { Name = host.Name, Instance = host, Position = pos, Kind = "QuestActor" })
+                                    elseif #nextNpcs < limits.MaxNpcs then
+                                        table.insert(nextNpcs, { Name = host.Name, Instance = host, Position = pos, Kind = "Npc" })
+                                    end
+                                end
+                            end
+                        end
+                    elseif desc:IsA("Model") or desc:IsA("BasePart") or desc:IsA("Tool") then
+                        local fruitTarget, decorHit = resolveFruitTarget(desc, ctx)
+                        if fruitTarget and not seenFruit[fruitTarget] then
+                            seenFruit[fruitTarget] = true
+                            table.insert(nextFruits, { Name = fruitTarget.Name, Instance = fruitTarget, Kind = "Fruit" })
+                        elseif decorHit and not fruitTarget then
+                            decorFruits += 1
+                        else
+                            local chestTarget, chestKind = resolveChestTarget(desc, ctx)
+                            if chestTarget and chestKind == "Chest" and not seenChest[chestTarget] and #nextChests < limits.MaxChests then
+                                local base = findPrimaryBasePart(chestTarget)
+                                if base then
+                                    seenChest[chestTarget] = true
+                                    table.insert(nextChests, { Name = chestTarget.Name, Instance = chestTarget, BasePart = base, Kind = "Chest" })
+                                end
+                            elseif chestTarget and chestKind == "QuestCrate" and not seenQuestCrate[chestTarget] then
+                                seenQuestCrate[chestTarget] = true
+                                table.insert(nextQuestCrates, { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" })
+                            elseif not chestTarget and #nextDrops < limits.MaxDrops then
+                                local dropTarget = resolveDropTarget(desc, ctx, true)
+                                if dropTarget and not seenDrop[dropTarget] then
+                                    local base = findPrimaryBasePart(dropTarget)
+                                    if base then
+                                        seenDrop[dropTarget] = true
+                                        table.insert(nextDrops, { Name = dropTarget.Name, Instance = dropTarget, BasePart = base, Kind = "Drop" })
+                                    end
+                                end
                             end
                         end
                     end
@@ -36127,36 +37016,52 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         end
 
         local function tryAddIsland(inst, label)
+            local name = label or (inst and inst.Name) or ""
+            if name == "" or hasKeyword(name, ISLAND_EXCLUDE_KEYWORDS) then
+                return
+            end
             local cf = CharacterUtil.GetInstanceCFrame(inst)
             if not cf then
                 return
             end
-            local name = label or inst.Name
-            if not seenIsland[name] then
-                seenIsland[name] = true
+            local key = string.lower(name)
+            if not seenIsland[key] then
+                seenIsland[key] = true
                 table.insert(nextIslands, { Name = name, Instance = inst, CFrame = cf })
             end
         end
 
-        for _, top in ipairs(Workspace:GetChildren()) do
-            if top ~= Workspace.CurrentCamera and top.Name ~= "Terrain" then
-                if top:IsA("SpawnLocation") then
-                    tryAddIsland(top, "Spawn: " .. top.Name)
-                elseif top:IsA("Folder") and hasKeyword(top.Name, { "island", "map", "location", "region", "world", "sea", "zone" }) then
-                    for _, sub in ipairs(top:GetChildren()) do
-                        if sub:IsA("Model") or sub:IsA("BasePart") or sub:IsA("Folder") then
-                            if sub:IsA("Folder") then
-                                local sp = sub:FindFirstChildWhichIsA("BasePart", true)
-                                if sp then
-                                    tryAddIsland(sp, sub.Name)
-                                end
-                            else
-                                tryAddIsland(sub)
-                            end
+        local function scanIslandContainer(container, depth)
+            if depth > 2 or not container then
+                return
+            end
+            for _, sub in ipairs(container:GetChildren()) do
+                if not hasKeyword(sub.Name, ISLAND_EXCLUDE_KEYWORDS) and not sub:IsA("Sound") and not sub:IsA("SoundGroup") then
+                    local subLow = string.lower(sub.Name)
+                    if (sub:IsA("Folder") or sub:IsA("Model")) and ISLAND_CONTAINER_FOLDERS[subLow] then
+                        scanIslandContainer(sub, depth + 1)
+                    elseif sub:IsA("Folder") then
+                        local sp = sub:FindFirstChildWhichIsA("BasePart", true)
+                        if sp then
+                            tryAddIsland(sp, sub.Name)
+                        end
+                    elseif sub:IsA("Model") or sub:IsA("BasePart") then
+                        if not isPlayerCharacter(sub) then
+                            tryAddIsland(sub, sub.Name)
                         end
                     end
+                end
+            end
+        end
+
+        for _, top in ipairs(Workspace:GetChildren()) do
+            if top ~= Workspace.CurrentCamera and top.Name ~= "Terrain" and not hasKeyword(top.Name, ISLAND_EXCLUDE_KEYWORDS) then
+                if top:IsA("SpawnLocation") then
+                    tryAddIsland(top, "Spawn: " .. top.Name)
+                elseif (top:IsA("Folder") or top:IsA("Model")) and (ISLAND_CONTAINER_FOLDERS[string.lower(top.Name)] or hasKeyword(top.Name, { "island", "map", "location", "region", "world", "sea", "zone", "area" })) then
+                    scanIslandContainer(top, 1)
                 elseif top:IsA("Model") and not isPlayerCharacter(top) and hasKeyword(top.Name, ISLAND_KEYWORDS) then
-                    tryAddIsland(top)
+                    tryAddIsland(top, top.Name)
                 end
             end
         end
@@ -36229,31 +37134,40 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
 
         -- Merge instances added/removed by DescendantAdded while ScanWorkspace yielded across batches
         for _, pending in ipairs(self._pendingAdds) do
-            if pending.Kind == "Npc" and pending.Instance.Parent and not seenNpc[pending.Instance] then
+            if pending.Kind == "QuestActor" and pending.Instance and pending.Instance.Parent and not seenNpc[pending.Instance] then
                 seenNpc[pending.Instance] = true
-                table.insert(nextNpcs, { Name = pending.Name, Instance = pending.Instance, Position = pending.Position })
-            elseif pending.Kind == "Boss" and pending.Model.Parent and not seenMob[pending.Model] then
+                table.insert(nextQuestActors, { Name = pending.Name, Instance = pending.Instance, Position = pending.Position, Kind = "QuestActor" })
+            elseif pending.Kind == "Npc" and pending.Instance and pending.Instance.Parent and not seenNpc[pending.Instance] then
+                seenNpc[pending.Instance] = true
+                table.insert(nextNpcs, { Name = pending.Name, Instance = pending.Instance, Position = pending.Position, Kind = "Npc" })
+            elseif pending.Kind == "Boss" and pending.Model and pending.Model.Parent and not seenMob[pending.Model] then
                 seenMob[pending.Model] = true
-                table.insert(nextBosses, { Name = pending.Name, Model = pending.Model, Humanoid = pending.Humanoid, Root = pending.Root })
-            elseif pending.Kind == "Enemy" and pending.Model.Parent and pending.Humanoid.Health > 0 and not seenMob[pending.Model] then
+                table.insert(nextBosses, { Name = pending.Name, Model = pending.Model, Humanoid = pending.Humanoid, Root = pending.Root, Kind = "Boss" })
+            elseif pending.Kind == "Enemy" and pending.Model and pending.Model.Parent and pending.Humanoid and pending.Humanoid.Health > 0 and not seenMob[pending.Model] then
                 seenMob[pending.Model] = true
-                table.insert(nextEnemies, { Name = pending.Name, Model = pending.Model, Humanoid = pending.Humanoid, Root = pending.Root })
-            elseif pending.Kind == "Fruit" and pending.Instance.Parent and not seenFruit[pending.Instance] then
+                table.insert(nextEnemies, { Name = pending.Name, Model = pending.Model, Humanoid = pending.Humanoid, Root = pending.Root, Kind = "Enemy" })
+            elseif pending.Kind == "Fruit" and pending.Instance and pending.Instance.Parent and not seenFruit[pending.Instance] then
                 seenFruit[pending.Instance] = true
-                table.insert(nextFruits, { Name = pending.Name, Instance = pending.Instance })
-            elseif pending.Kind == "Chest" and pending.Instance.Parent and not seenChest[pending.Instance] then
+                table.insert(nextFruits, { Name = pending.Name, Instance = pending.Instance, Kind = "Fruit" })
+            elseif pending.Kind == "Chest" and pending.Instance and pending.Instance.Parent and not seenChest[pending.Instance] then
                 seenChest[pending.Instance] = true
-                table.insert(nextChests, { Name = pending.Name, Instance = pending.Instance, BasePart = pending.BasePart })
-            elseif pending.Kind == "Drop" and pending.Instance.Parent and not seenDrop[pending.Instance] and #nextDrops < (self.MaxTrackedDrops or 180) then
+                table.insert(nextChests, { Name = pending.Name, Instance = pending.Instance, BasePart = pending.BasePart, Kind = "Chest" })
+            elseif pending.Kind == "QuestCrate" and pending.Instance and pending.Instance.Parent and not seenQuestCrate[pending.Instance] then
+                seenQuestCrate[pending.Instance] = true
+                table.insert(nextQuestCrates, { Name = pending.Name, Instance = pending.Instance, Kind = "QuestCrate" })
+            elseif pending.Kind == "Drop" and pending.Instance and pending.Instance.Parent and not seenDrop[pending.Instance] and #nextDrops < (self.MaxTrackedDrops or 180) then
                 seenDrop[pending.Instance] = true
-                table.insert(nextDrops, { Name = pending.Name, Instance = pending.Instance, BasePart = pending.BasePart })
+                table.insert(nextDrops, { Name = pending.Name, Instance = pending.Instance, BasePart = pending.BasePart, Kind = "Drop" })
             end
         end
         for inst in pairs(self._pendingRemoves) do
             self:PruneList(nextFruits, function(x) return x.Instance == inst and nil or x.Instance end)
             self:PruneList(nextChests, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:PruneList(nextQuestCrates, function(x) return x.Instance == inst and nil or x.Instance end)
             self:PruneList(nextDrops, function(x) return x.Instance == inst and nil or x.Instance end)
             self:PruneList(nextNpcs, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:PruneList(nextQuestActors, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:PruneList(nextUnknown, function(x) return x.Instance == inst and nil or x.Instance end)
             self:PruneList(nextEnemies, function(x) return x.Model == inst and nil or x.Model end)
             self:PruneList(nextBosses, function(x) return x.Model == inst and nil or x.Model end)
         end
@@ -36272,8 +37186,12 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.Enemies = nextEnemies
         self.Bosses = nextBosses
         self.Npcs = nextNpcs
+        self.QuestActors = nextQuestActors
+        self.UnknownHumanoids = nextUnknown
         self.Fruits = nextFruits
+        self.DecorFruits = decorFruits
         self.Chests = nextChests
+        self.QuestCrates = nextQuestCrates
         self.Drops = nextDrops
         self.Islands = nextIslands
         self.Remotes = nextRemotes
@@ -36282,32 +37200,38 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.Clicks = nextClicks
         self.Interactives = nextInteractives
         self.QuestUiElements = nextQuestUi
+        self.LastScanObjectsProcessed = processedObjects
 
         self._seenFruits = setmetatable({}, { __mode = "k" })
         for _, f in ipairs(nextFruits) do self._seenFruits[f.Instance] = true end
         self._seenChests = setmetatable({}, { __mode = "k" })
         for _, c in ipairs(nextChests) do self._seenChests[c.Instance] = true end
+        self._seenQuestCrates = setmetatable({}, { __mode = "k" })
+        for _, qc in ipairs(nextQuestCrates) do self._seenQuestCrates[qc.Instance] = true end
         self._seenDrops = setmetatable({}, { __mode = "k" })
         for _, d in ipairs(nextDrops) do self._seenDrops[d.Instance] = true end
         self._seenNpcs = setmetatable({}, { __mode = "k" })
         for _, n in ipairs(nextNpcs) do self._seenNpcs[n.Instance] = true end
+        for _, qa in ipairs(nextQuestActors) do self._seenNpcs[qa.Instance] = true end
+        self._seenUnknown = setmetatable({}, { __mode = "k" })
+        for _, u in ipairs(nextUnknown) do self._seenUnknown[u.Instance] = true end
 
         self:BindStatWatchers()
         self:RefreshStats()
         self:RefreshQuestStatus()
         self:UpdateCurrentIsland()
         ProgressionDB:EvaluateRuntime(self)
-        VerifyRegistry:Set("FruitTracking", "PARTIALLY VERIFIED", #nextFruits .. " fruit(s) tracked")
-        VerifyRegistry:Set("ChestTracking", "PARTIALLY VERIFIED", #nextChests .. " chest(s) tracked")
+        VerifyRegistry:Set("FruitTracking", "PARTIALLY VERIFIED", ("%d interactive fruit(s), %d decor filtered"):format(#nextFruits, decorFruits))
+        VerifyRegistry:Set("ChestTracking", "PARTIALLY VERIFIED", ("%d chest(s), %d quest crate(s) filtered"):format(#nextChests, #nextQuestCrates))
         VerifyRegistry:Set("DropTracking", "PARTIALLY VERIFIED", #nextDrops .. " collectible drop(s) tracked")
 
         self.LastScanAt = os.clock()
         self.LastScanDurationMs = math.floor((self.LastScanAt - scanStart) * 1000 + 0.5)
-        self.LastScanSummary = ("%dE %dB %dN %dF %dC %dD %dR"):format(
-            #nextEnemies, #nextBosses, #nextNpcs, #nextFruits, #nextChests, #nextDrops, #nextRemotes
+        self.LastScanSummary = ("%dE %dB %dN %dQ %dF %dC %dCr %dD %dR"):format(
+            #nextEnemies, #nextBosses, #nextNpcs, #nextQuestActors, #nextFruits, #nextChests, #nextQuestCrates, #nextDrops, #nextRemotes
         )
         self.LastScanState = "Complete"
-        Runtime:Debug("Discovery", ("Scan finished in %d ms: %s"):format(self.LastScanDurationMs, self.LastScanSummary))
+        Runtime:Debug("Discovery", ("Scan finished in %d ms (%d objs): %s"):format(self.LastScanDurationMs, processedObjects, self.LastScanSummary))
         if self.LastScanDurationMs >= 1500 then
             Runtime:RecordPerfWarning("DiscoveryScan", ("Slow world scan (%d ms)"):format(self.LastScanDurationMs))
         end
@@ -36340,37 +37264,6 @@ function Discovery:PruneList(entries, getInst)
     end
 end
 
-local FAST_IGNORE_CLASSES = {
-    ParticleEmitter = true,
-    Trail = true,
-    Beam = true,
-    Sparkles = true,
-    Fire = true,
-    Smoke = true,
-    Explosion = true,
-    Sound = true,
-    Highlight = true,
-    Animator = true,
-    Animation = true,
-    Attachment = true,
-    Weld = true,
-    WeldConstraint = true,
-    Motor6D = true,
-    Snap = true,
-    Decal = true,
-    Texture = true,
-    ForceField = true,
-    PointLight = true,
-    SpotLight = true,
-    SurfaceLight = true,
-    NumberValue = true,
-    BoolValue = true,
-    IntValue = true,
-    StringValue = true,
-    Vector3Value = true,
-    CFrameValue = true,
-}
-
 function Discovery:EnsureWatched(onFruitAdded)
     if self._watchersBound then
         return
@@ -36378,8 +37271,8 @@ function Discovery:EnsureWatched(onFruitAdded)
     self._watchersBound = true
     self:BindStatWatchers()
 
-    local function pushPendingAdd(entry)
-        if self.IsScanning and #self._pendingAdds < (self.MaxPendingAdds or 400) then
+    local function pushPendingAdd(entry, limits)
+        if self.IsScanning and #self._pendingAdds < (limits and limits.MaxPendingAdds or self.MaxPendingAdds or 400) then
             table.insert(self._pendingAdds, entry)
         end
     end
@@ -36393,28 +37286,40 @@ function Discovery:EnsureWatched(onFruitAdded)
             return
         end
 
+        local limits = self:GetLimits()
+
         if inst:IsA("Humanoid") then
             local model = inst.Parent
-            local kind, root = self:_classifyHumanoid(model, inst)
-            if kind == "Npc" and not self._seenNpcs[model] then
+            local ctx = getWorkspaceContext(model)
+            local kind, root = self:_classifyHumanoid(model, inst, ctx)
+            if kind == "QuestActor" and not self._seenNpcs[model] and #self.QuestActors < limits.MaxQuestActors then
+                self._seenNpcs[model] = true
+                local entry = { Name = model.Name, Instance = model, Position = root.Position, Kind = "QuestActor" }
+                table.insert(self.QuestActors, entry)
+                pushPendingAdd(entry, limits)
+                self:_emitUpdated()
+            elseif kind == "Npc" and not self._seenNpcs[model] and #self.Npcs < limits.MaxNpcs then
                 self._seenNpcs[model] = true
                 local entry = { Name = model.Name, Instance = model, Position = root.Position, Kind = "Npc" }
                 table.insert(self.Npcs, entry)
-                pushPendingAdd(entry)
+                pushPendingAdd(entry, limits)
                 self:_emitUpdated()
-            elseif kind == "Boss" and not self._seenHumanoids[model] then
+            elseif kind == "Boss" and not self._seenHumanoids[model] and #self.Bosses < limits.MaxBosses then
                 local entry = { Name = model.Name, Model = model, Humanoid = inst, Root = root, Kind = "Boss" }
                 table.insert(self.Bosses, entry)
                 self:_attachHumanoidLifecycle(model, inst, true)
-                pushPendingAdd(entry)
+                pushPendingAdd(entry, limits)
                 self:_emitBossEvent("Spawned", model.Name, model)
                 self:_emitUpdated()
-            elseif kind == "Enemy" and inst.Health > 0 and not self._seenHumanoids[model] then
+            elseif kind == "Enemy" and inst.Health > 0 and not self._seenHumanoids[model] and #self.Enemies < limits.MaxEnemies then
                 local entry = { Name = model.Name, Model = model, Humanoid = inst, Root = root, Kind = "Enemy" }
                 table.insert(self.Enemies, entry)
                 self:_attachHumanoidLifecycle(model, inst, false)
-                pushPendingAdd(entry)
+                pushPendingAdd(entry, limits)
                 self:_emitUpdated()
+            elseif kind == "Unknown" and not self._seenUnknown[model] and #self.UnknownHumanoids < limits.MaxUnknown then
+                self._seenUnknown[model] = true
+                table.insert(self.UnknownHumanoids, { Name = model.Name, Instance = model, MaxHealth = math.floor(tonumber(inst.MaxHealth) or 0) })
             end
             return
         end
@@ -36423,12 +37328,31 @@ function Discovery:EnsureWatched(onFruitAdded)
             return
         end
 
-        local fruitTarget = resolveFruitTarget(inst)
+        local isCandidateSignal = inst:IsA("Tool") or inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") or inst:IsA("TouchTransmitter")
+        if not isCandidateSignal then
+            local pName = inst.Parent and inst.Parent.Name or ""
+            local matchedHint = hasKeyword(inst.Name, FRUIT_KEYWORDS)
+                or hasKeyword(inst.Name, CHEST_KEYWORDS)
+                or hasKeyword(inst.Name, QUEST_CRATE_KEYWORDS)
+                or hasKeyword(inst.Name, DROP_KEYWORDS)
+                or hasKeyword(pName, DROP_PARENT_HINTS)
+                or hasKeyword(pName, { "fruit", "fruits", "spawnedfruits", "chest", "chests", "treasurechests", "quest", "quests" })
+            if not matchedHint then
+                return
+            end
+        end
+
+        local ctx = getWorkspaceContext(inst)
+        if ctx.inPlayerChar or ctx.inSoundOrFxFolder then
+            return
+        end
+
+        local fruitTarget = resolveFruitTarget(inst, ctx)
         if fruitTarget and not self._seenFruits[fruitTarget] then
             self._seenFruits[fruitTarget] = true
             local entry = { Name = fruitTarget.Name, Instance = fruitTarget, Kind = "Fruit" }
             table.insert(self.Fruits, entry)
-            pushPendingAdd(entry)
+            pushPendingAdd(entry, limits)
             if onFruitAdded then
                 pcall(onFruitAdded, fruitTarget)
             end
@@ -36436,23 +37360,30 @@ function Discovery:EnsureWatched(onFruitAdded)
             return
         end
 
-        local chestTarget = resolveChestTarget(inst)
-        if chestTarget and not self._seenChests[chestTarget] then
+        local chestTarget, chestKind = resolveChestTarget(inst, ctx)
+        if chestTarget and chestKind == "Chest" and not self._seenChests[chestTarget] and #self.Chests < limits.MaxChests then
             local base = findPrimaryBasePart(chestTarget)
             if base then
                 self._seenChests[chestTarget] = true
                 local entry = { Name = chestTarget.Name, Instance = chestTarget, BasePart = base, Kind = "Chest" }
                 table.insert(self.Chests, entry)
-                pushPendingAdd(entry)
+                pushPendingAdd(entry, limits)
                 self:_emitUpdated()
             end
             return
-        end
-
-        if #self.Drops >= (self.MaxTrackedDrops or 180) then
+        elseif chestTarget and chestKind == "QuestCrate" and not self._seenQuestCrates[chestTarget] then
+            self._seenQuestCrates[chestTarget] = true
+            local entry = { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" }
+            table.insert(self.QuestCrates, entry)
+            pushPendingAdd(entry, limits)
+            self:_emitUpdated()
             return
         end
-        local dropTarget = resolveDropTarget(inst)
+
+        if #self.Drops >= limits.MaxDrops then
+            return
+        end
+        local dropTarget = resolveDropTarget(inst, ctx, true)
         if dropTarget and not self._seenDrops[dropTarget] then
             local base = findPrimaryBasePart(dropTarget)
             if base then
@@ -36464,7 +37395,7 @@ function Discovery:EnsureWatched(onFruitAdded)
                         self:RecordLoot("Boss (" .. self._lastBossDefeat.Name .. ")", dropTarget.Name)
                     end
                 end
-                pushPendingAdd(entry)
+                pushPendingAdd(entry, limits)
                 self:_emitUpdated()
             end
         end
@@ -36486,6 +37417,10 @@ function Discovery:EnsureWatched(onFruitAdded)
             self._seenChests[inst] = nil
             self:PruneList(self.Chests, function(x) return x.Instance == inst and nil or x.Instance end)
             self:_emitUpdated()
+        elseif self._seenQuestCrates[inst] then
+            self._seenQuestCrates[inst] = nil
+            self:PruneList(self.QuestCrates, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:_emitUpdated()
         elseif self._seenDrops[inst] then
             self._seenDrops[inst] = nil
             self:PruneList(self.Drops, function(x) return x.Instance == inst and nil or x.Instance end)
@@ -36493,7 +37428,11 @@ function Discovery:EnsureWatched(onFruitAdded)
         elseif self._seenNpcs[inst] then
             self._seenNpcs[inst] = nil
             self:PruneList(self.Npcs, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:PruneList(self.QuestActors, function(x) return x.Instance == inst and nil or x.Instance end)
             self:_emitUpdated()
+        elseif self._seenUnknown[inst] then
+            self._seenUnknown[inst] = nil
+            self:PruneList(self.UnknownHumanoids, function(x) return x.Instance == inst and nil or x.Instance end)
         end
     end)
     Runtime:TrackConnection("DiscoveryWatchers", remConn)
@@ -36516,14 +37455,24 @@ end
 function Discovery:BuildReport()
     local lines = {
         "=== RAZEN HUB - VOX SEAS RUNTIME DISCOVERY REPORT (v2.0) ===",
-        ("Executor: %s | Mobile UI: %s"):format(Compat.GetExecutorName(), tostring(Compat.IsMobile())),
+        ("Executor: %s | Mobile UI: %s | Caps: %s"):format(Compat.GetExecutorName(), tostring(Compat.IsMobile()), Compat.GetCapsSummary()),
         ("PlaceId: %s | JobId: %s"):format(tostring(game.PlaceId), tostring(game.JobId)),
         ("PlayerLevel: %s (%s) | Island: %s"):format(tostring(State.PlayerLevel or "Unverified"), tostring(State.PlayerLevelSource), tostring(State.CurrentIsland)),
+        ("IslandSignals -> Attr: %s | Prox: %s | Conflict: %s"):format(
+            tostring(State.AttributeLocation or "None"),
+            tostring(State.ProximityIsland or "None"),
+            tostring(State.IslandConflict or "None")
+        ),
         ("Profile -> Race: %s | Fruit: %s | Beli: %s | Frags: %s | StatPts: %s"):format(
             tostring(State.PlayerRace), tostring(State.PlayerFruit), tostring(State.PlayerBeli), tostring(State.PlayerFragments), tostring(State.PlayerStatPoints)
         ),
-        ("Counts -> Enemies: %d | Bosses: %d | NPCs: %d | Fruits: %d | Chests: %d | Drops: %d | Islands: %d | Remotes: %d | Stats: %d"):format(
-            #self.Enemies, #self.Bosses, #self.Npcs, #self.Fruits, #self.Chests, #self.Drops, #self.Islands, #self.Remotes, #self.Stats
+        ("ScanMetrics -> Processed: %d | Duration: %d ms | State: %s"):format(
+            self.LastScanObjectsProcessed or 0, self.LastScanDurationMs or 0, tostring(self.LastScanState or "Idle")
+        ),
+        ("Counts -> Enemies: %d | Bosses: %d | NPCs: %d | QuestActors: %d | UnknownHumanoids: %d | Fruits(Dropped): %d (DecorIgnored: %d) | Chests: %d | QuestCrates: %d | Drops: %d | Islands: %d | Remotes: %d | Stats: %d"):format(
+            #self.Enemies, #self.Bosses, #self.Npcs, #self.QuestActors, #self.UnknownHumanoids,
+            #self.Fruits, self.DecorFruits or 0, #self.Chests, #self.QuestCrates, #self.Drops,
+            #self.Islands, #self.Remotes, #self.Stats
         ),
         "",
         "-- Verification Status --",
@@ -36607,8 +37556,11 @@ function Discovery:BuildReport()
     end, 25)
     appendList("Enemies (sample)", self.Enemies, function(e) return safePath(e and e.Model, e and e.Name) end, 25)
     appendList("NPCs (sample)", self.Npcs, function(n) return safePath(n and n.Instance, n and n.Name) end, 35)
-    appendList("Fruits", self.Fruits, function(f) return safePath(f and f.Instance, f and f.Name) end, 20)
+    appendList("Quest Actors (sample)", self.QuestActors, function(q) return safePath(q and q.Instance, q and q.Name) end, 25)
+    appendList("Unknown / Non-Enemy Humanoids", self.UnknownHumanoids, function(u) return safePath(u and u.Instance, u and u.Name) .. " (MaxHP=" .. tostring(u and u.MaxHealth or 0) .. ")" end, 25)
+    appendList("Dropped World Fruits", self.Fruits, function(f) return safePath(f and f.Instance, f and f.Name) end, 20)
     appendList("Chests (sample)", self.Chests, function(c) return safePath(c and c.Instance, c and c.Name) end, 25)
+    appendList("Quest Crates / Objectives (Excluded from Chests)", self.QuestCrates, function(qc) return safePath(qc and qc.Instance, qc and qc.Name) end, 25)
     appendList("Drops / Materials", self.Drops, function(d) return safePath(d and d.Instance, d and d.Name) end, 25)
     appendList("Inventory Tools & Backpack", self.InventoryItems, function(t) return ("[%s] %s (%s, Mastery=%s)"):format(t.Category, t.Item, t.Location, t.Mastery) end, 40)
     appendList("Stored Fruits (Read-Only)", self.StoredFruits, function(sf) return ("[%s] %s"):format(sf.Source, sf.Fruit) end, 25)
@@ -36628,7 +37580,7 @@ end
 -- 8. Unified ESP Renderer (Drawing API with BillboardGui Fallback)
 -- ============================================================================
 local EspEngine = {
-    MaxEntries = 100,
+    MaxEntries = Compat.IsMobile() and 50 or 100,
     Categories = {
         Fruits = { Enabled = false, Color = Color3.fromRGB(255, 110, 199), Prefix = "Fruit" },
         Chests = { Enabled = false, Color = Color3.fromRGB(255, 210, 75), Prefix = "Chest" },
@@ -36638,10 +37590,36 @@ local EspEngine = {
     _entries = {},
     _activeCount = 0,
     _running = false,
+    _hasDrawingEntries = false,
+    _lastRenderAt = 0,
+    _lastDistCalcAt = 0,
+    _lastBillboardAt = 0,
 }
 
 function EspEngine:GetActiveCount()
     return self._activeCount
+end
+
+function EspEngine:GetMaxEntries()
+    if State and State.MobilePerfMode then
+        return 30
+    end
+    return Compat.IsMobile() and 50 or 100
+end
+
+function EspEngine:GetEffectiveRange()
+    local cfgDist = (State and tonumber(State.EspMaxDistance)) or 4000
+    if State and State.MobilePerfMode then
+        return math.min(cfgDist, 2500)
+    end
+    return cfgDist
+end
+
+function EspEngine:SyncSettings()
+    self.MaxEntries = self:GetMaxEntries()
+    if self._running then
+        self:_syncTargets()
+    end
 end
 
 local function destroyVisual(entry)
@@ -36662,16 +37640,24 @@ local function destroyVisual(entry)
     entry._cachedText = nil
     entry._lastAppliedText = nil
     entry._lastDistInt = nil
+    entry._lastVis = nil
+    entry._lastX = nil
+    entry._lastY = nil
+    entry._lastInRange = nil
 end
 
 function EspEngine:ClearCategory(category)
+    local anyDraw = false
     for inst, entry in pairs(self._entries) do
         if entry.Category == category then
             destroyVisual(entry)
             self._entries[inst] = nil
             self._activeCount = math.max(self._activeCount - 1, 0)
+        elseif entry.DrawingText then
+            anyDraw = true
         end
     end
+    self._hasDrawingEntries = anyDraw
 end
 
 function EspEngine:ClearAll()
@@ -36683,6 +37669,8 @@ function EspEngine:ClearAll()
         self._entries[inst] = nil
     end
     self._activeCount = 0
+    self._hasDrawingEntries = false
+    Runtime:UnscheduleTask("EspSync", false)
     Runtime:ClearBucket("EspRender")
     Runtime:ClearBucket("EspSync")
     self._running = false
@@ -36697,8 +37685,10 @@ function EspEngine:_ensureVisual(inst, category, name)
         end
         return existing
     end
-    if self._activeCount >= (self.MaxEntries or 100) then
-        Runtime:RecordPerfWarning("EspLimit", "ESP entry cap reached (" .. tostring(self.MaxEntries) .. "); distant/excess visuals skipped")
+    local maxEntries = self:GetMaxEntries()
+    self.MaxEntries = maxEntries
+    if self._activeCount >= maxEntries then
+        Runtime:RecordPerfWarning("EspLimit", "ESP entry cap reached (" .. tostring(maxEntries) .. "); distant/excess visuals skipped")
         return nil
     end
     local cfg = self.Categories[category]
@@ -36714,6 +37704,10 @@ function EspEngine:_ensureVisual(inst, category, name)
         _cachedText = nil,
         _lastAppliedText = nil,
         _lastDistInt = nil,
+        _lastVis = nil,
+        _lastX = nil,
+        _lastY = nil,
+        _lastInRange = nil,
     }
 
     if Compat.Caps.Drawing then
@@ -36728,6 +37722,7 @@ function EspEngine:_ensureVisual(inst, category, name)
         })
         if txt then
             entry.DrawingText = txt
+            self._hasDrawingEntries = true
         end
     end
 
@@ -36764,17 +37759,35 @@ function EspEngine:_syncTargets()
     if Runtime.Destroyed then
         return
     end
+    local maxEntries = self:GetMaxEntries()
+    self.MaxEntries = maxEntries
+    local effRange = self:GetEffectiveRange()
+    local root = CharacterUtil.GetRoot()
+    local cam = Workspace.CurrentCamera
+    local originPos = root and root.Position or (cam and cam.CFrame.Position)
+
     local function syncList(cat, list, getInst)
         if not self.Categories[cat].Enabled then
             return
         end
         local activeSet = {}
+        local candidates = {}
         for _, item in ipairs(list) do
             local inst = getInst(item)
             if inst and inst.Parent then
                 activeSet[inst] = true
+                local d = 0
+                if originPos then
+                    local part = item.BasePart or item.Root or findPrimaryBasePart(inst)
+                    local pos = part and part.Position or CharacterUtil.GetInstancePosition(inst)
+                    d = pos and (pos - originPos).Magnitude or effRange
+                end
+                if not originPos or d <= effRange or self._entries[inst] ~= nil then
+                    table.insert(candidates, { inst = inst, name = item.Name, dist = d })
+                end
             end
         end
+
         for inst, entry in pairs(self._entries) do
             if entry.Category == cat and (not activeSet[inst] or not inst.Parent) then
                 destroyVisual(entry)
@@ -36782,14 +37795,18 @@ function EspEngine:_syncTargets()
                 self._activeCount = math.max(self._activeCount - 1, 0)
             end
         end
-        for _, item in ipairs(list) do
-            if self._activeCount >= (self.MaxEntries or 100) then
+
+        if #candidates > 1 and originPos then
+            table.sort(candidates, function(a, b)
+                return a.dist < b.dist
+            end)
+        end
+
+        for _, cand in ipairs(candidates) do
+            if self._activeCount >= maxEntries then
                 break
             end
-            local inst = getInst(item)
-            if inst and inst.Parent then
-                self:_ensureVisual(inst, cat, item.Name)
-            end
+            self:_ensureVisual(cand.inst, cat, cand.name)
         end
     end
 
@@ -36797,6 +37814,15 @@ function EspEngine:_syncTargets()
     syncList("Chests", Discovery.Chests, function(x) return x.Instance end)
     syncList("Drops", Discovery.Drops, function(x) return x.Instance end)
     syncList("Bosses", Discovery.Bosses, function(x) return x.Model end)
+
+    local anyDraw = false
+    for _, entry in pairs(self._entries) do
+        if entry.DrawingText then
+            anyDraw = true
+            break
+        end
+    end
+    self._hasDrawingEntries = anyDraw
 end
 
 function EspEngine:SetCategoryEnabled(category, enabled)
@@ -36823,6 +37849,7 @@ function EspEngine:SetCategoryEnabled(category, enabled)
     if anyEnabled and not self._running then
         self:_startLoop()
     elseif not anyEnabled and self._running then
+        Runtime:UnscheduleTask("EspSync", false)
         Runtime:ClearBucket("EspRender")
         Runtime:ClearBucket("EspSync")
         self._running = false
@@ -36838,18 +37865,38 @@ function EspEngine:_startLoop()
     self._running = true
     self:_syncTargets()
 
-    Runtime:Spawn("EspSync", function()
-        while self._running and not Runtime.Destroyed do
-            task.wait(0.75 * Runtime:GetThrottleFactor())
+    Runtime:ScheduleTask("EspSync", {
+        Priority = Runtime.Priority.NORMAL,
+        Interval = 0.75,
+        MobileMultiplier = 1.65,
+        PauseWhenHidden = false,
+        RunImmediately = false,
+        Fn = function()
             if self._running and not Runtime.Destroyed then
                 self:_syncTargets()
             end
-        end
-    end)
+        end,
+    })
 
     local conn = RunService.RenderStepped:Connect(function()
         if Runtime.Destroyed or not self._running then
             return
+        end
+
+        local now = os.clock()
+        local mobilePerf = State and State.MobilePerfMode == true
+        if not self._hasDrawingEntries then
+            local bbInterval = mobilePerf and 0.35 or 0.20
+            if (now - self._lastBillboardAt) < bbInterval then
+                return
+            end
+            self._lastBillboardAt = now
+        elseif mobilePerf or Runtime.Perf.Throttled then
+            local minStep = Runtime.Perf.Throttled and 0.05 or 0.033
+            if (now - self._lastRenderAt) < minStep then
+                return
+            end
+            self._lastRenderAt = now
         end
 
         local cam = Workspace.CurrentCamera
@@ -36858,6 +37905,13 @@ function EspEngine:_startLoop()
         if not cam or not originPos then
             return
         end
+
+        local distInterval = mobilePerf and 0.30 or 0.15
+        local recalcDist = (now - self._lastDistCalcAt) >= distInterval or not self._hasDrawingEntries
+        if recalcDist then
+            self._lastDistCalcAt = now
+        end
+        local effRange = self:GetEffectiveRange()
 
         for inst, entry in pairs(self._entries) do
             if not inst or not inst.Parent then
@@ -36874,39 +37928,62 @@ function EspEngine:_startLoop()
                 end
                 if not pos then
                     if entry.DrawingText then
-                        entry.DrawingText.Visible = false
+                        if entry._lastVis ~= false then
+                            entry._lastVis = false
+                            entry.DrawingText.Visible = false
+                        end
                     elseif entry.Billboard then
-                        entry.Billboard.Enabled = false
+                        if entry._lastInRange ~= false then
+                            entry._lastInRange = false
+                            entry.Billboard.Enabled = false
+                        end
                     end
                 else
-                    local dist = (pos - originPos).Magnitude
-                    local inRange = dist <= State.EspMaxDistance
-                    local distInt = math.floor(dist + 0.5)
-                    if entry._lastDistInt ~= distInt then
-                        entry._lastDistInt = distInt
-                        local cfg = self.Categories[entry.Category]
-                        entry._cachedText = ("[%s] %s [%dm]"):format(cfg.Prefix, entry.Name, distInt)
+                    local inRange = entry._lastInRange
+                    if recalcDist or inRange == nil then
+                        local dist = (pos - originPos).Magnitude
+                        inRange = dist <= effRange
+                        entry._lastInRange = inRange
+                        local distInt = math.floor(dist + 0.5)
+                        if entry._lastDistInt ~= distInt then
+                            entry._lastDistInt = distInt
+                            local cfg = self.Categories[entry.Category]
+                            entry._cachedText = ("[%s] %s [%dm]"):format(cfg.Prefix, entry.Name, distInt)
+                        end
                     end
 
                     if entry.DrawingText then
                         if inRange then
                             local screenPos, onScreen = cam:WorldToViewportPoint(pos + Vector3.new(0, 2.5, 0))
                             if onScreen and screenPos.Z > 0 then
-                                entry.DrawingText.Position = Vector2.new(screenPos.X, screenPos.Y)
-                                if entry._lastAppliedText ~= entry._cachedText then
+                                local sx = math.floor(screenPos.X + 0.5)
+                                local sy = math.floor(screenPos.Y + 0.5)
+                                if entry._lastX ~= sx or entry._lastY ~= sy then
+                                    entry._lastX = sx
+                                    entry._lastY = sy
+                                    entry.DrawingText.Position = Vector2.new(sx, sy)
+                                end
+                                if entry._cachedText and entry._lastAppliedText ~= entry._cachedText then
                                     entry._lastAppliedText = entry._cachedText
                                     entry.DrawingText.Text = entry._cachedText
                                 end
-                                entry.DrawingText.Visible = true
-                            else
+                                if entry._lastVis ~= true then
+                                    entry._lastVis = true
+                                    entry.DrawingText.Visible = true
+                                end
+                            elseif entry._lastVis ~= false then
+                                entry._lastVis = false
                                 entry.DrawingText.Visible = false
                             end
-                        else
+                        elseif entry._lastVis ~= false then
+                            entry._lastVis = false
                             entry.DrawingText.Visible = false
                         end
                     elseif entry.Billboard then
-                        entry.Billboard.Enabled = inRange
-                        if inRange and entry.BillboardLabel and entry._lastAppliedText ~= entry._cachedText then
+                        if entry.Billboard.Enabled ~= inRange then
+                            entry.Billboard.Enabled = inRange
+                        end
+                        if inRange and entry.BillboardLabel and entry._cachedText and entry._lastAppliedText ~= entry._cachedText then
                             entry._lastAppliedText = entry._cachedText
                             entry.BillboardLabel.Text = entry._cachedText
                         end
@@ -37316,8 +38393,11 @@ function AutoLevelEngine:Stop(reason)
     self._token += 1
     self._pendingLevelUp = nil
     self._deadPaused = false
+    self._recoveryUntil = nil
     self.CurrentMob = nil
     self.RetryCount = 0
+    Runtime:UnscheduleTask("AutoLevel", false)
+    Runtime:ClearBucket("AutoLevel")
     Movement:Cancel()
     self:Transition(AUTO_LEVEL_STATES.STOPPED, reason or "Disabled", self.VerificationNote)
 end
@@ -37465,29 +38545,11 @@ function AutoLevelEngine:_step(myToken)
 
         local offset = State.AutoLevelSafeMode and Vector3.new(0, math.max(State.ApproachOffset.Y, 9), 4) or State.ApproachOffset
         local targetCf = mob.Root.CFrame * CFrame.new(offset)
-        if (root.Position - targetCf.Position).Magnitude <= 7 then
+        local moveState = Movement:DriveTween("AutoLevel", targetCf, State.TweenSpeed, { ArrivalDist = 7 })
+        if moveState == "Arrived" then
             self:Transition(AUTO_LEVEL_STATES.FARMING, "In position (Combat/EXP unverified)", "PARTIALLY VERIFIED (Positioning)")
-            return
-        end
-
-        Movement:TweenTo(targetCf, State.TweenSpeed, function()
-            return myToken ~= self._token
-                or not Runtime:IsEnabled("AutoLevel")
-                or not mob.Model.Parent
-                or mob.Humanoid.Health <= 0
-                or self:IsTimedOut()
-        end, function()
-            if mob.Root.Parent then
-                return mob.Root.CFrame * CFrame.new(offset)
-            end
-            return nil
-        end)
-
-        if myToken == self._token and Runtime:IsEnabled("AutoLevel") and mob.Model.Parent and mob.Humanoid.Health > 0 then
-            local curRoot = CharacterUtil.GetRoot()
-            if curRoot and (curRoot.Position - (mob.Root.CFrame * CFrame.new(offset)).Position).Magnitude <= 9 then
-                self:Transition(AUTO_LEVEL_STATES.FARMING, "In position (Combat/EXP unverified)", "PARTIALLY VERIFIED (Positioning)")
-            end
+        elseif moveState == "NoChar" then
+            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Character missing")
         end
 
     elseif st == AUTO_LEVEL_STATES.FARMING then
@@ -37553,11 +38615,17 @@ function AutoLevelEngine:_step(myToken)
                 self.Reason .. " (Retries paused — waiting)",
                 self.VerificationNote
             )
-            task.wait(2.5)
-            return
+            return 2.5
         end
-        local backoff = math.min(1.0 + self.RetryCount * 0.75, 4.0)
-        task.wait(backoff)
+        local now = os.clock()
+        if not self._recoveryUntil or self._recoveryUntil < now - 10 then
+            local backoff = math.min(1.0 + self.RetryCount * 0.75, 4.0)
+            self._recoveryUntil = now + backoff
+            return math.min(backoff, 0.5)
+        elseif now < self._recoveryUntil then
+            return 0.35
+        end
+        self._recoveryUntil = nil
         if myToken == self._token and Runtime:IsEnabled("AutoLevel") then
             self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Retrying (" .. self.RetryCount .. "/" .. self.MaxRetries .. ")")
         end
@@ -37567,29 +38635,39 @@ end
 function AutoLevelEngine:Start()
     self._token += 1
     local myToken = self._token
-    local featToken = Runtime:GetFeatureToken("AutoLevel")
     self.RetryCount = 0
     self._deadPaused = false
     self._pendingLevelUp = nil
+    self._recoveryUntil = nil
     self:Transition(AUTO_LEVEL_STATES.INITIALIZING, "Starting Auto Level Foundation")
 
     Runtime:ClearBucket("AutoLevel")
-    Runtime:Spawn("AutoLevel", function()
-        while myToken == self._token and featToken == Runtime:GetFeatureToken("AutoLevel") and Runtime:IsEnabled("AutoLevel") and not Runtime.Destroyed do
-            local ok, err = pcall(self._step, self, myToken)
-            if myToken ~= self._token or featToken ~= Runtime:GetFeatureToken("AutoLevel") or not Runtime:IsEnabled("AutoLevel") or Runtime.Destroyed then
-                break
+    Runtime:ScheduleTask("AutoLevel", {
+        FeatureId = "AutoLevel",
+        Priority = Runtime.Priority.HIGH,
+        Interval = 0.25,
+        GetInterval = function()
+            return math.max(State.PollInterval, 0.15)
+        end,
+        MobileMultiplier = 1.25,
+        PauseWhenHidden = false,
+        OnStop = function()
+            Movement:Cancel()
+        end,
+        Fn = function()
+            if myToken ~= self._token or Runtime.Destroyed or not Runtime:IsEnabled("AutoLevel") then
+                return
             end
+            local ok, waitRet = pcall(self._step, self, myToken)
             if not ok then
                 self.RetryCount += 1
-                Runtime:Warn("AutoLevel", err)
-                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Step error: " .. tostring(err), "ERROR")
-                task.wait(math.min(0.4 * self.RetryCount, 3.0))
-            else
-                task.wait(math.max(State.PollInterval, 0.15))
+                Runtime:Warn("AutoLevel", waitRet)
+                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Step error: " .. tostring(waitRet), "ERROR")
+                return math.min(0.4 * self.RetryCount, 3.0)
             end
-        end
-    end)
+            return waitRet
+        end,
+    })
 end
 
 -- ============================================================================
@@ -37891,6 +38969,7 @@ function CombatEngine:StopAll()
     self._cachedTarget = nil
     self._cachedTargetAt = 0
     self._errorStreak = 0
+    Runtime:UnscheduleTask("CombatEngine", false)
     Runtime:ClearBucket("CombatEngine")
     table.clear(self._skillNextReady)
     self._nextAttackAt = 0
@@ -37904,11 +38983,8 @@ function CombatEngine:SyncWorker()
         self:StopAll()
         return
     end
-    if self._runningToken == self._token and Runtime.Buckets.CombatEngine then
-        Runtime:PruneBucket("CombatEngine")
-        if #Runtime.Buckets.CombatEngine.Tasks > 0 then
-            return
-        end
+    if self._runningToken == self._token and Runtime.Scheduler.Tasks["CombatEngine"] then
+        return
     end
 
     self._token += 1
@@ -37917,70 +38993,64 @@ function CombatEngine:SyncWorker()
     self._errorStreak = 0
     Runtime:ClearBucket("CombatEngine")
 
-    Runtime:Spawn("CombatEngine", function()
-        while myToken == self._token and self:AnyEnabled() and not Runtime.Destroyed do
-            local okStep, resWait = pcall(function()
-                local char = CharacterUtil.GetCharacter()
-                local hum = CharacterUtil.GetHumanoid(char)
-                local root = CharacterUtil.GetRoot(char)
-                local now = os.clock()
-
-                if not char or not hum or not root or hum.Health <= 0 then
-                    self._cachedTarget = nil
-                    self:_setStatus("Paused (Dead / Respawning)", "None", nil, "Waiting")
-                    return 0.25
-                end
-
-                if Runtime:IsEnabled("CombatAutoEquip") then
-                    self:TryAutoEquip(char, hum, now)
-                end
-
-                local target, dist = self:FindTarget(root.Position)
-                local targetLabel = target and target.Name or "None"
-                local attackOn = Runtime:IsEnabled("LocalAutoAttack")
-                local skillOn = Runtime:IsEnabled("CombatAutoSkill")
-                local canAct = (not State.CombatRequireTarget) or (target ~= nil)
-
-                if not (attackOn or skillOn) then
-                    local eq = char:FindFirstChildOfClass("Tool")
-                    self:_setStatus("Auto Equip Active", targetLabel, dist, eq and ("Held: " .. eq.Name) or "Equipping")
-                elseif not canAct then
-                    self:_setStatus("Waiting for Target", "None", nil, "Range Guard")
-                else
-                    local didAct, actLabel = false, nil
-                    if skillOn then
-                        local okSkill, skLabel = self:TrySkill(now)
-                        if okSkill then
-                            didAct = true
-                            actLabel = skLabel
-                        end
-                    end
-                    if attackOn then
-                        local okAtk, atkLabel = self:TryAttack(char, now)
-                        if okAtk then
-                            didAct = true
-                            actLabel = actLabel or atkLabel
-                        end
-                    end
-                    local label = target and ("Engaging " .. target.Name) or "Free Swing / Skill"
-                    self:_setStatus(label, targetLabel, dist, didAct and actLabel or self.LastAction)
-                end
-                return math.min(math.max(State.LocalAttackInterval, 0.08), math.max(State.PollInterval, 0.1))
-            end)
-
+    Runtime:ScheduleTask("CombatEngine", {
+        Priority = Runtime.Priority.CRITICAL,
+        Interval = 0.12,
+        MobileMultiplier = 1.15,
+        PauseWhenHidden = false,
+        Fn = function()
             if myToken ~= self._token or not self:AnyEnabled() or Runtime.Destroyed then
-                break
+                Runtime:UnscheduleTask("CombatEngine", false)
+                return
             end
-            if not okStep then
-                self._errorStreak += 1
-                Runtime:Warn("CombatEngine", resWait)
-                task.wait(math.min(0.4 * self._errorStreak, 3.0))
+            local char = CharacterUtil.GetCharacter()
+            local hum = CharacterUtil.GetHumanoid(char)
+            local root = CharacterUtil.GetRoot(char)
+            local now = os.clock()
+
+            if not char or not hum or not root or hum.Health <= 0 then
+                self._cachedTarget = nil
+                self:_setStatus("Paused (Dead / Respawning)", "None", nil, "Waiting")
+                return 0.25
+            end
+
+            if Runtime:IsEnabled("CombatAutoEquip") then
+                self:TryAutoEquip(char, hum, now)
+            end
+
+            local target, dist = self:FindTarget(root.Position)
+            local targetLabel = target and target.Name or "None"
+            local attackOn = Runtime:IsEnabled("LocalAutoAttack")
+            local skillOn = Runtime:IsEnabled("CombatAutoSkill")
+            local canAct = (not State.CombatRequireTarget) or (target ~= nil)
+
+            if not (attackOn or skillOn) then
+                local eq = char:FindFirstChildOfClass("Tool")
+                self:_setStatus("Auto Equip Active", targetLabel, dist, eq and ("Held: " .. eq.Name) or "Equipping")
+            elseif not canAct then
+                self:_setStatus("Waiting for Target", "None", nil, "Range Guard")
             else
-                self._errorStreak = 0
-                task.wait(math.max(tonumber(resWait) or 0.15, 0.08))
+                local didAct, actLabel = false, nil
+                if skillOn then
+                    local okSkill, skLabel = self:TrySkill(now)
+                    if okSkill then
+                        didAct = true
+                        actLabel = skLabel
+                    end
+                end
+                if attackOn then
+                    local okAtk, atkLabel = self:TryAttack(char, now)
+                    if okAtk then
+                        didAct = true
+                        actLabel = actLabel or atkLabel
+                    end
+                end
+                local label = target and ("Engaging " .. target.Name) or "Free Swing / Skill"
+                self:_setStatus(label, targetLabel, dist, didAct and actLabel or self.LastAction)
             end
-        end
-    end)
+            return math.min(math.max(State.LocalAttackInterval, 0.08), math.max(State.PollInterval, 0.1))
+        end,
+    })
 end
 
 -- ============================================================================
@@ -38372,6 +39442,7 @@ function BossManager:StopAutoBoss(reason)
     self._token += 1
     self.CurrentTarget = nil
     self.Status = reason or "Idle"
+    Runtime:UnscheduleTask("AutoBoss", false)
     Movement:Cancel()
     Runtime:ClearBucket("AutoBoss")
     self:_emitStatus()
@@ -38381,91 +39452,75 @@ function BossManager:StartAutoBoss()
     self:Init()
     self._token += 1
     local myToken = self._token
-    local featToken = Runtime:GetFeatureToken("AutoBoss")
     self._deadPaused = false
     self.Status = "Searching Bosses"
     self:_emitStatus()
 
     Runtime:ClearBucket("AutoBoss")
     local lastSelectAt = 0
-    local errStreak = 0
-    Runtime:Spawn("AutoBoss", function()
-        while myToken == self._token and featToken == Runtime:GetFeatureToken("AutoBoss") and Runtime:IsEnabled("AutoBoss") and not Runtime.Destroyed do
-            local okStep, waitTime = pcall(function()
-                local char = CharacterUtil.GetCharacter()
-                local root = CharacterUtil.GetRoot(char)
-                local hum = CharacterUtil.GetHumanoid(char)
-
-                if not char or not root or not hum or hum.Health <= 0 or self._deadPaused then
-                    self.CurrentTarget = nil
-                    self.Status = "Paused (Dead / Respawning)"
-                    self:_emitStatus()
-                    return 0.35
-                end
-
-                if State.BossSafeMode and (hum.Health / math.max(hum.MaxHealth, 1)) <= 0.25 and isValidCombatant(self.CurrentTarget) then
-                    root.CFrame = self.CurrentTarget.Root.CFrame * CFrame.new(0, 28, 0)
-                    self.Status = "Safe Mode Evade (Low HP)"
-                    self:_emitStatus()
-                    return 0.35
-                end
-
-                local now = os.clock()
-                local target = self.CurrentTarget
-                if not isValidCombatant(target) or (now - lastSelectAt) >= 0.75 then
-                    lastSelectAt = now
-                    target = self:SelectAutoTarget()
-                end
-
-                if not isValidCombatant(target) then
-                    self.CurrentTarget = nil
-                    self.Status = (State.BossPriority == "Selected Boss" and (not State.SelectedBoss or State.SelectedBoss == ""))
-                        and "Select a Boss First"
-                        or "Waiting for Matching Boss"
-                    self:_emitStatus()
-                    return math.max(State.PollInterval, 0.25)
-                end
-
-                self.CurrentTarget = target
-                local offset = State.BossSafeMode and Vector3.new(0, math.max(State.ApproachOffset.Y, 10), 6) or State.ApproachOffset
-                local targetCf = target.Root.CFrame * CFrame.new(offset)
-                local dist = (root.Position - targetCf.Position).Magnitude
-                if dist > 7 then
-                    self.Status = ("Approaching %s (%.0f st)"):format(target.Name, dist)
-                    self:_emitStatus()
-                    Movement:TweenTo(targetCf, State.TweenSpeed, function()
-                        return myToken ~= self._token
-                            or featToken ~= Runtime:GetFeatureToken("AutoBoss")
-                            or not Runtime:IsEnabled("AutoBoss")
-                            or not isValidCombatant(target)
-                            or self._deadPaused
-                    end, function()
-                        if target.Root.Parent then
-                            return target.Root.CFrame * CFrame.new(offset)
-                        end
-                        return nil
-                    end)
-                else
-                    self.Status = ("Tracking %s (HP: %.0f)"):format(target.Name, target.Humanoid.Health)
-                    self:_emitStatus()
-                    root.CFrame = CFrame.lookAt(root.Position, Vector3.new(target.Root.Position.X, root.Position.Y, target.Root.Position.Z))
-                end
-                return math.max(State.PollInterval, 0.15)
-            end)
-
-            if myToken ~= self._token or featToken ~= Runtime:GetFeatureToken("AutoBoss") or not Runtime:IsEnabled("AutoBoss") or Runtime.Destroyed then
-                break
+    Runtime:ScheduleTask("AutoBoss", {
+        FeatureId = "AutoBoss",
+        Priority = Runtime.Priority.HIGH,
+        Interval = 0.25,
+        MobileMultiplier = 1.25,
+        PauseWhenHidden = false,
+        OnStop = function()
+            Movement:Cancel()
+        end,
+        Fn = function()
+            if myToken ~= self._token or not Runtime:IsEnabled("AutoBoss") or Runtime.Destroyed then
+                return
             end
-            if not okStep then
-                errStreak += 1
-                Runtime:Warn("AutoBoss", waitTime)
-                task.wait(math.min(0.4 * errStreak, 3.0))
+            local char = CharacterUtil.GetCharacter()
+            local root = CharacterUtil.GetRoot(char)
+            local hum = CharacterUtil.GetHumanoid(char)
+
+            if not char or not root or not hum or hum.Health <= 0 or self._deadPaused then
+                self.CurrentTarget = nil
+                self.Status = "Paused (Dead / Respawning)"
+                self:_emitStatus()
+                return 0.35
+            end
+
+            if State.BossSafeMode and (hum.Health / math.max(hum.MaxHealth, 1)) <= 0.25 and isValidCombatant(self.CurrentTarget) then
+                root.CFrame = self.CurrentTarget.Root.CFrame * CFrame.new(0, 28, 0)
+                self.Status = "Safe Mode Evade (Low HP)"
+                self:_emitStatus()
+                return 0.35
+            end
+
+            local now = os.clock()
+            local target = self.CurrentTarget
+            if not isValidCombatant(target) or (now - lastSelectAt) >= 0.75 then
+                lastSelectAt = now
+                target = self:SelectAutoTarget()
+            end
+
+            if not isValidCombatant(target) then
+                self.CurrentTarget = nil
+                self.Status = (State.BossPriority == "Selected Boss" and (not State.SelectedBoss or State.SelectedBoss == ""))
+                    and "Select a Boss First"
+                    or "Waiting for Matching Boss"
+                self:_emitStatus()
+                return math.max(State.PollInterval, 0.25)
+            end
+
+            self.CurrentTarget = target
+            local offset = State.BossSafeMode and Vector3.new(0, math.max(State.ApproachOffset.Y, 10), 6) or State.ApproachOffset
+            local targetCf = target.Root.CFrame * CFrame.new(offset)
+            local dist = (root.Position - targetCf.Position).Magnitude
+            if dist > 7 then
+                self.Status = ("Approaching %s (%.0f st)"):format(target.Name, dist)
+                self:_emitStatus()
+                Movement:DriveTween("AutoBoss", targetCf, State.TweenSpeed, { ArrivalDist = 7 })
             else
-                errStreak = 0
-                task.wait(math.max(tonumber(waitTime) or 0.15, 0.1))
+                self.Status = ("Tracking %s (HP: %.0f)"):format(target.Name, target.Humanoid.Health)
+                self:_emitStatus()
+                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(target.Root.Position.X, root.Position.Y, target.Root.Position.Z))
             end
-        end
-    end)
+            return math.max(State.PollInterval, 0.15)
+        end,
+    })
 end
 
 -- ============================================================================
@@ -38526,7 +39581,7 @@ local function registerAllFeatures(uiRefs)
         end
     end)
 
-    -- Approach Selected Enemy (Tween positioning only; cached target & token-locked worker)
+    -- Approach Selected Enemy (Tween positioning only; cached target & scheduler-driven)
     Runtime:RegisterFeature("AutoApproachEnemy", function()
         pauseConflictingMovement("AutoApproachEnemy", "Approach Enemy")
         local cachedClosest = nil
@@ -38538,7 +39593,10 @@ local function registerAllFeatures(uiRefs)
             local hum = CharacterUtil.GetHumanoid()
             if not wanted or not root or not hum or hum.Health <= 0 then
                 cachedClosest = nil
-                return
+                if Movement._owner == "AutoApproachEnemy" then
+                    Movement:Cancel()
+                end
+                return 0.35
             end
             local now = os.clock()
             if cachedWanted ~= wanted or not isValidCombatant(cachedClosest) or (now - lastLookupAt) >= 0.75 then
@@ -38557,28 +39615,22 @@ local function registerAllFeatures(uiRefs)
                 end
             end
             local closest = cachedClosest
-            if closest then
+            if closest and featToken == Runtime:GetFeatureToken("AutoApproachEnemy") then
                 local targetCf = closest.Root.CFrame * CFrame.new(State.ApproachOffset)
-                if (root.Position - targetCf.Position).Magnitude > 6 then
-                    Movement:TweenTo(targetCf, State.TweenSpeed, function()
-                        return featToken ~= Runtime:GetFeatureToken("AutoApproachEnemy")
-                            or not Runtime:IsEnabled("AutoApproachEnemy")
-                            or not isValidCombatant(closest)
-                    end, function()
-                        if closest.Root.Parent then
-                            return closest.Root.CFrame * CFrame.new(State.ApproachOffset)
-                        end
-                        return nil
-                    end)
-                else
+                local moveState = Movement:DriveTween("AutoApproachEnemy", targetCf, State.TweenSpeed, { ArrivalDist = 6 })
+                if moveState == "Arrived" and closest.Root.Parent then
                     root.CFrame = CFrame.lookAt(root.Position, closest.Root.Position)
                 end
+            elseif Movement._owner == "AutoApproachEnemy" then
+                Movement:Cancel()
             end
         end, function()
             return math.max(State.PollInterval, 0.1)
-        end)
+        end, { Priority = Runtime.Priority.HIGH, MobileMultiplier = 1.25 })
     end, function()
-        Movement:Cancel()
+        if Movement._owner == "AutoApproachEnemy" then
+            Movement:Cancel()
+        end
     end)
 
     -- Unified Combat Features (Auto Equip, Local Auto Attack, Auto Skill KeyClick)
@@ -38659,9 +39711,18 @@ local function registerAllFeatures(uiRefs)
     end
 
     local function collectNearestFromList(featureId, entries, cooldowns, cooldownSec, maxDist, extraValidFn, lootKind)
+        if #entries == 0 then
+            if Movement._owner == featureId then
+                Movement:Cancel()
+            end
+            return false
+        end
         local root = CharacterUtil.GetRoot()
         local hum = CharacterUtil.GetHumanoid()
         if not root or not hum or hum.Health <= 0 then
+            if Movement._owner == featureId then
+                Movement:Cancel()
+            end
             return false
         end
         local now = os.clock()
@@ -38682,21 +39743,28 @@ local function registerAllFeatures(uiRefs)
             end
         end
         if not bestEntry or not bestPart then
+            if Movement._owner == featureId then
+                Movement:Cancel()
+            end
             return false
         end
-        local arrived = Movement:TweenTo(bestPart.CFrame * CFrame.new(0, 3, 0), State.TweenSpeed, function()
-            return not Runtime:IsEnabled(featureId) or not bestEntry.Instance.Parent
-        end)
-        if arrived and bestEntry.Instance.Parent then
-            local curRoot = CharacterUtil.GetRoot()
-            local okAct = activateWorldTarget(bestEntry.Instance, curRoot)
-            if okAct and lootKind then
-                Discovery:RecordLoot(lootKind, bestEntry.Name)
-            end
-            cooldowns[bestEntry.Instance] = os.clock() + (cooldownSec or 45)
-        else
-            cooldowns[bestEntry.Instance] = os.clock() + 8
-        end
+        local pickedInst = bestEntry.Instance
+        local pickedName = bestEntry.Name
+        Movement:DriveTween(featureId, bestPart.CFrame * CFrame.new(0, 3, 0), State.TweenSpeed, {
+            ArrivalDist = 6,
+            OnArrived = function()
+                if not Runtime:IsEnabled(featureId) or not pickedInst.Parent then
+                    cooldowns[pickedInst] = os.clock() + 8
+                    return
+                end
+                local curRoot = CharacterUtil.GetRoot()
+                local okAct = activateWorldTarget(pickedInst, curRoot)
+                if okAct and lootKind then
+                    Discovery:RecordLoot(lootKind, pickedName)
+                end
+                cooldowns[pickedInst] = os.clock() + (okAct and (cooldownSec or 45) or 8)
+            end,
+        })
         return true
     end
 
@@ -38705,9 +39773,11 @@ local function registerAllFeatures(uiRefs)
             collectNearestFromList("AutoCollectChests", Discovery.Chests, chestCooldowns, 45, math.huge, isChestCollectible, "Chest")
         end, function()
             return math.max(State.PollInterval, 0.3)
-        end)
+        end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
-        Movement:Cancel()
+        if Movement._owner == "AutoCollectChests" then
+            Movement:Cancel()
+        end
     end)
 
     Runtime:RegisterFeature("AutoCollectFruits", function()
@@ -38728,9 +39798,11 @@ local function registerAllFeatures(uiRefs)
             end
         end, function()
             return math.max(State.PollInterval, 0.35)
-        end)
+        end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
-        Movement:Cancel()
+        if Movement._owner == "AutoCollectFruits" then
+            Movement:Cancel()
+        end
     end)
 
     Runtime:RegisterFeature("AutoCollectDrops", function()
@@ -38738,9 +39810,11 @@ local function registerAllFeatures(uiRefs)
             collectNearestFromList("AutoCollectDrops", Discovery.Drops, dropCooldowns, 30, math.max(tonumber(State.DropsMaxDistance) or 1500, 50), nil, "World Drop")
         end, function()
             return math.max(State.PollInterval, 0.3)
-        end)
+        end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
-        Movement:Cancel()
+        if Movement._owner == "AutoCollectDrops" then
+            Movement:Cancel()
+        end
     end)
 
     -- WalkSpeed
@@ -38774,7 +39848,7 @@ local function registerAllFeatures(uiRefs)
             end
         end, function()
             return 0.25
-        end)
+        end, { Priority = Runtime.Priority.HIGH, MobileMultiplier = 1.4 })
     end, function()
         Runtime:RestoreBackup("WalkSpeed")
     end)
@@ -38809,14 +39883,16 @@ local function registerAllFeatures(uiRefs)
                         end
                     end)
                 end
-                h.UseJumpPower = true
+                if not h.UseJumpPower then
+                    h.UseJumpPower = true
+                end
                 if h.JumpPower ~= State.JumpPowerValue then
                     h.JumpPower = State.JumpPowerValue
                 end
             end
         end, function()
             return 0.25
-        end)
+        end, { Priority = Runtime.Priority.HIGH, MobileMultiplier = 1.4 })
     end, function()
         Runtime:RestoreBackup("JumpPower")
     end)
@@ -38953,7 +40029,9 @@ local function registerAllFeatures(uiRefs)
                 bg.Parent = root
             end
 
-            hum.PlatformStand = true
+            if not hum.PlatformStand then
+                hum.PlatformStand = true
+            end
             local moveDir = Vector3.zero
             local typing = UserInputService:GetFocusedTextBox() ~= nil
             if not typing then
@@ -39079,14 +40157,17 @@ local function registerAllFeatures(uiRefs)
             table.clear(changedParts)
 
             local canYield = not Runtime.Destroyed and (type(coroutine.isyieldable) ~= "function" or coroutine.isyieldable())
+            local batchCap = (State and State.MobilePerfMode) and 220 or 400
             local function runRestore()
+                local sliceStart = os.clock()
                 for idx, inst in ipairs(effectsSnap) do
                     if myRestoreToken ~= lowGfxRestoreToken then return end
                     if inst and inst.Parent then
                         pcall(function() inst.Enabled = true end)
                     end
-                    if canYield and idx % 400 == 0 then
+                    if canYield and (idx % batchCap == 0 or (os.clock() - sliceStart) >= 0.003) then
                         task.wait()
+                        sliceStart = os.clock()
                     end
                 end
                 for idx, item in ipairs(partsSnap) do
@@ -39094,8 +40175,9 @@ local function registerAllFeatures(uiRefs)
                     if item.p and item.p.Parent then
                         pcall(function() item.p.Material = item.m end)
                     end
-                    if canYield and idx % 400 == 0 then
+                    if canYield and (idx % batchCap == 0 or (os.clock() - sliceStart) >= 0.003) then
                         task.wait()
+                        sliceStart = os.clock()
                     end
                 end
             end
@@ -39110,6 +40192,8 @@ local function registerAllFeatures(uiRefs)
         local featToken = Runtime:GetFeatureToken("LowGfx")
         Runtime:Spawn("LowGfx", function()
             local list = Workspace:GetDescendants()
+            local sliceStart = os.clock()
+            local applyBatch = (State and State.MobilePerfMode) and 250 or 500
             for idx, inst in ipairs(list) do
                 if featToken ~= Runtime:GetFeatureToken("LowGfx") or not Runtime:IsEnabled("LowGfx") or Runtime.Destroyed then
                     return
@@ -39129,8 +40213,9 @@ local function registerAllFeatures(uiRefs)
                         Runtime:RecordPerfWarning("LowGfx", "Part cap (" .. MAX_TRACKED_PARTS .. ") reached; skipping additional part material mutations for safe reversibility")
                     end
                 end
-                if idx % 500 == 0 then
+                if idx % applyBatch == 0 or (os.clock() - sliceStart) >= 0.003 then
                     task.wait()
+                    sliceStart = os.clock()
                 end
             end
         end)
@@ -39138,22 +40223,27 @@ local function registerAllFeatures(uiRefs)
         Runtime:RestoreBackup("LowGfx")
     end)
 
-    -- Anti-AFK
+    -- Anti-AFK (only active if getconnections or VirtualUser is supported)
     Runtime:RegisterFeature("AntiAFK", function()
+        if not (Compat.Caps.getconnections or Compat.Caps.virtualuser) then
+            Runtime:Notify("Errors", "Anti-AFK Unavailable", "Neither getconnections nor VirtualUser is available.", "Warning", 3)
+            Runtime:SetFeature("AntiAFK", false)
+            return
+        end
         local disabled = Compat.DisableSignalConnections(LocalPlayer.Idled)
-        if disabled == 0 then
+        if disabled == 0 and Compat.Caps.virtualuser then
             local okVU, vu = pcall(function()
                 return Compat.GetService("VirtualUser")
             end)
-            local conn = LocalPlayer.Idled:Connect(function()
-                if okVU and vu then
+            if okVU and vu then
+                local conn = LocalPlayer.Idled:Connect(function()
                     pcall(function()
                         vu:CaptureController()
                         vu:ClickButton2(Vector2.zero)
                     end)
-                end
-            end)
-            Runtime:TrackConnection("AntiAFK", conn)
+                end)
+                Runtime:TrackConnection("AntiAFK", conn)
+            end
         end
     end)
 
@@ -39223,11 +40313,22 @@ local function buildUI()
         end
     end
 
-    local function refreshWorld(includeRemotes, notifyUser)
+    local function getCombinedNpcs()
+        local combined = {}
+        for _, npc in ipairs(Discovery.Npcs) do
+            table.insert(combined, npc)
+        end
+        for _, qa in ipairs(Discovery.QuestActors or {}) do
+            table.insert(combined, qa)
+        end
+        return combined
+    end
+
+    local function refreshWorld(includeRemotes, notifyUser, forceRestart)
         if uiRefs.SetStatus then
             uiRefs.SetStatus("Discovery", "Scanning...", "Warning")
         end
-        local okScan, scanCompleted = pcall(Discovery.ScanWorkspace, Discovery, includeRemotes)
+        local okScan, scanCompleted = pcall(Discovery.ScanWorkspace, Discovery, includeRemotes, forceRestart)
         if not okScan then
             local scanErr = tostring(scanCompleted)
             Runtime:Warn("Discovery", "Workspace scan failed: " .. scanErr)
@@ -39240,6 +40341,12 @@ local function buildUI()
             return false
         end
         if not scanCompleted then
+            if uiRefs.SetStatus then
+                uiRefs.SetStatus("Discovery", State.DiscoveryStatusText or Discovery.LastScanState or "Idle", "Warning")
+            end
+            if notifyUser then
+                Runtime:Notify("Discovery", "Discovery Skipped", "A workspace scan was interrupted or already in progress.", "Warning", 3)
+            end
             return false
         end
         if uiRefs.UpdateDiscoveryUI then
@@ -39249,8 +40356,8 @@ local function buildUI()
             Runtime:Notify(
                 "Discovery",
                 "Discovery Complete",
-                ("Found %dE | %dB | %dN | %dF | %dC | %dD | %dR"):format(
-                    #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #Discovery.Fruits, #Discovery.Chests, #Discovery.Drops, #Discovery.Remotes
+                ("Found %dE | %dB | %dN | %dQ | %dF | %dC | %dD | %dR"):format(
+                    #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #(Discovery.QuestActors or {}), #Discovery.Fruits, #Discovery.Chests, #Discovery.Drops, #Discovery.Remotes
                 ),
                 "Success",
                 4
@@ -39384,9 +40491,11 @@ local function buildUI()
         statusLabel.ZIndex = 62
         statusLabel.Parent = card
 
+        local footerH = isMobile and 38 or 32
+
         local boxContainer = Instance.new("Frame")
         boxContainer.Position = UDim2.fromOffset(12, 84)
-        boxContainer.Size = UDim2.new(1, -24, 1, -134)
+        boxContainer.Size = UDim2.new(1, -24, 1, -(98 + footerH))
         boxContainer.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
         boxContainer.BorderSizePixel = 0
         boxContainer.ZIndex = 62
@@ -39404,6 +40513,7 @@ local function buildUI()
         scroller.Size = UDim2.new(1, -8, 1, -8)
         scroller.BackgroundTransparency = 1
         scroller.BorderSizePixel = 0
+        scroller.ScrollingEnabled = true
         scroller.ScrollBarThickness = isMobile and 6 or 4
         scroller.ScrollBarImageColor3 = Color3.fromRGB(140, 140, 140)
         scroller.ScrollingDirection = Enum.ScrollingDirection.Y
@@ -39441,8 +40551,8 @@ local function buildUI()
         end
 
         local footer = Instance.new("Frame")
-        footer.Position = UDim2.new(0, 12, 1, -42)
-        footer.Size = UDim2.new(1, -24, 0, 32)
+        footer.Position = UDim2.new(0, 12, 1, -(footerH + 10))
+        footer.Size = UDim2.new(1, -24, 0, footerH)
         footer.BackgroundTransparency = 1
         footer.ZIndex = 62
         footer.Parent = card
@@ -39788,7 +40898,7 @@ local function buildUI()
             Name = "Scan World",
             Icon = "search",
             Callback = function()
-                refreshWorld(true, true)
+                refreshWorld(true, true, true)
             end,
         },
         {
@@ -39996,7 +41106,7 @@ local function buildUI()
     TabFarm:Button({
         Name = "Refresh Enemy List",
         Callback = function()
-            refreshWorld(false, false)
+            refreshWorld(false, false, true)
         end,
     })
 
@@ -40531,8 +41641,8 @@ local function buildUI()
             Name = "Tween to Fruit Dealer / Gacha",
             Icon = "map-pin",
             Callback = function()
-                for _, npc in ipairs(Discovery.Npcs) do
-                    if npc.Instance.Parent and ProgressionDB.NameMatches(npc.Name, VoxSeasDB.FruitNpcs) then
+                for _, npc in ipairs(getCombinedNpcs()) do
+                    if npc.Instance and npc.Instance.Parent and ProgressionDB.NameMatches(npc.Name, VoxSeasDB.FruitNpcs) then
                         local cf = CharacterUtil.GetInstanceCFrame(npc.Instance)
                         if cf then
                             Runtime:Spawn("ManualTweenNpc", function()
@@ -40832,8 +41942,8 @@ local function buildUI()
                 end
             end
         elseif cat == "Special NPCs" then
-            for _, npc in ipairs(Discovery.Npcs) do
-                if npc.Instance.Parent and ProgressionDB.NameMatches(npc.Name, VoxSeasDB.SpecialNpcs) then
+            for _, npc in ipairs(getCombinedNpcs()) do
+                if npc.Instance and npc.Instance.Parent and ProgressionDB.NameMatches(npc.Name, VoxSeasDB.SpecialNpcs) then
                     addDest(npc.Name, function()
                         local cf = CharacterUtil.GetInstanceCFrame(npc.Instance)
                         return cf and (cf * CFrame.new(0, 3, 4)) or nil
@@ -40859,8 +41969,8 @@ local function buildUI()
                 end)
             end
         else
-            for _, npc in ipairs(Discovery.Npcs) do
-                if npc.Instance.Parent then
+            for _, npc in ipairs(getCombinedNpcs()) do
+                if npc.Instance and npc.Instance.Parent then
                     addDest(npc.Name, function()
                         local cf = CharacterUtil.GetInstanceCFrame(npc.Instance)
                         return cf and (cf * CFrame.new(0, 3, 4)) or nil
@@ -40940,8 +42050,8 @@ local function buildUI()
     TabTeleport:Button({
         Name = "Tween to NPC",
         Callback = function()
-            for _, npc in ipairs(Discovery.Npcs) do
-                if npc.Name == State.SelectedNpc and npc.Instance.Parent then
+            for _, npc in ipairs(getCombinedNpcs()) do
+                if npc.Name == State.SelectedNpc and npc.Instance and npc.Instance.Parent then
                     local cf = CharacterUtil.GetInstanceCFrame(npc.Instance)
                     if cf then
                         Runtime:Spawn("ManualTweenNpc", function()
@@ -41316,9 +42426,11 @@ local function buildUI()
         Flag = "Misc_LowGfx",
         Callback = function(v) Runtime:SetFeature("LowGfx", v) end,
     })
+    local canAntiAfk = Compat.Caps.getconnections or Compat.Caps.virtualuser
     TabMisc:Toggle({
-        Name = "Anti-AFK",
-        Default = true,
+        Name = canAntiAfk and "Anti-AFK" or "Anti-AFK [UNAVAILABLE]",
+        Default = canAntiAfk,
+        Disabled = not canAntiAfk,
         Flag = "Misc_AntiAFK",
         Callback = function(v) Runtime:SetFeature("AntiAFK", v) end,
     })
@@ -41414,6 +42526,38 @@ local function buildUI()
         Default = State.AdaptiveThrottle,
         Flag = "Settings_AdaptiveThrottle",
         Callback = function(v) State.AdaptiveThrottle = v end,
+    })
+    TabSettings:Toggle({
+        Name = "Mobile Performance Mode",
+        Desc = "Trade-off: caps ESP to 30 nearest targets (~30Hz Drawing / 0.35s Billboard), tightens scan slices/cache caps, and relaxes polling",
+        Default = State.MobilePerfMode,
+        Flag = "Settings_MobilePerfMode",
+        Callback = function(v)
+            State.MobilePerfMode = v == true
+            EspEngine:SyncSettings()
+            Runtime:Debug("Perf", "Mobile Performance Mode = " .. tostring(State.MobilePerfMode))
+            if uiRefs.SyncSystemTelemetry then
+                uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps)
+            end
+        end,
+    })
+    TabSettings:Toggle({
+        Name = "Pause Nonessential Tasks When UI Hidden",
+        Desc = "Pauses background UI/island telemetry refreshes while Razen Hub is closed or minimized",
+        Default = State.PauseNonEssentialWhenHidden,
+        Flag = "Settings_PauseHidden",
+        Callback = function(v) State.PauseNonEssentialWhenHidden = v == true end,
+    })
+    TabSettings:Slider({
+        Name = "Scheduler Frame Budget",
+        Desc = "Max milliseconds per frame allocated to scheduled feature tasks (excess tasks defer to next frame)",
+        Min = 1.5,
+        Max = 12.0,
+        Step = 0.5,
+        Default = State.SchedulerBudgetMs,
+        Suffix = " ms",
+        Flag = "Settings_SchedulerBudget",
+        Callback = function(v) State.SchedulerBudgetMs = v end,
     })
 
     TabSettings:Section("Razen Hub UI Customization (Desktop & Mobile)")
@@ -41602,14 +42746,21 @@ local function buildUI()
     local debugStatuses = TabDebug:Statuses({
         { Name = "FPS", Value = "--", Style = "Stat" },
         { Name = "Ping", Value = "N/A", Style = "Stat" },
-        { Name = "LuaMem", Value = "--", Style = "Stat" },
+        { Name = "LuaMem", Value = "N/A", Style = "Stat" },
         { Name = "ActiveLoops", Value = "0", Style = "Stat" },
         { Name = "Workers", Value = "0", Style = "Stat" },
+        { Name = "SchedTasks", Value = "0", Style = "Stat" },
+        { Name = "TaskRuns", Value = "0", Style = "Stat" },
+        { Name = "TaskTime", Value = "--", Style = "Stat" },
+        { Name = "SlowTasks", Value = "0 Slow", Style = "Badge", Tone = "Success" },
         { Name = "Connections", Value = "0", Style = "Stat" },
         { Name = "TrackedObjs", Value = "0", Style = "Stat" },
+        { Name = "CacheCounts", Value = "0", Style = "Stat" },
+        { Name = "Processed", Value = "0", Style = "Stat" },
         { Name = "EspVisuals", Value = "0", Style = "Stat" },
         { Name = "ScanState", Value = "Idle", Style = "Stat" },
         { Name = "LastScan", Value = "Not Scanned", Style = "Stat" },
+        { Name = "ExecCaps", Value = Compat.GetCapsSummary(), Style = "Stat" },
         { Name = "Errors", Value = "0", Style = "Badge", Tone = "Success" },
         { Name = "PerfWarn", Value = "OK", Style = "Badge", Tone = "Success" },
         { Name = "LastError", Value = "None", Style = "Stat" },
@@ -41670,7 +42821,7 @@ local function buildUI()
 
     TabDebug:Section("Diagnostic & Lifecycle Tools")
     TabDebug:ButtonRow({
-        { Name = "Scan World & Remotes", Icon = "search", Callback = function() refreshWorld(true, true) end },
+        { Name = "Scan World & Remotes", Icon = "search", Callback = function() refreshWorld(true, true, true) end },
         { Name = "Copy Discovery Report", Icon = "copy", Callback = copyDiscoveryReport },
         {
             Name = "Copy Debug Log",
@@ -41703,6 +42854,21 @@ local function buildUI()
         },
         { Name = "Reset State", Icon = "refresh-cw", Callback = function() Runtime:ResetState() end },
         { Name = "Unload", Icon = "power", Style = "Danger", Callback = function() Runtime:Destroy() end },
+    })
+
+    local schedulerTable = TabDebug:Table({
+        Name = "Scheduler Task Diagnostics",
+        Columns = {
+            { Name = "Task", Key = "Task", Width = 140 },
+            { Name = "Prio", Key = "Prio", Width = 52 },
+            { Name = "Runs", Key = "Runs", Width = 54 },
+            { Name = "AvgMs", Key = "AvgMs", Width = 64 },
+            { Name = "MaxMs", Key = "MaxMs", Width = 64 },
+            { Name = "State", Key = "State" },
+        },
+        Rows = {},
+        MaxRows = 6,
+        Search = false,
     })
 
     local perfWarnParagraph = TabDebug:Paragraph({
@@ -41768,6 +42934,7 @@ local function buildUI()
     local lastLootSig = nil
     local lastDebugLogSig = nil
     local lastPerfWarnSig = nil
+    local lastSchedSig = nil
     local dirtyLootTable = false
     uiRefs.SyncSystemTelemetry = function(measuredFps)
         if Runtime.Destroyed then
@@ -41784,13 +42951,16 @@ local function buildUI()
             end
         end
 
-        local memMb = collectgarbage("count") / 1024
-        Runtime.Perf.LuaMemMb = memMb
-        if memMb > (Runtime.Perf.PeakLuaMemMb or 0) then
-            Runtime.Perf.PeakLuaMemMb = memMb
-        end
-        if memMb >= 256 then
-            Runtime:RecordPerfWarning("HighMem", ("High Lua memory (%.1f MB)"):format(memMb))
+        local okMem, kbVal = pcall(collectgarbage, "count")
+        local memMb = (okMem and type(kbVal) == "number") and (kbVal / 1024) or nil
+        if memMb then
+            Runtime.Perf.LuaMemMb = memMb
+            if memMb > (Runtime.Perf.PeakLuaMemMb or 0) then
+                Runtime.Perf.PeakLuaMemMb = memMb
+            end
+            if memMb >= 256 then
+                Runtime:RecordPerfWarning("HighMem", ("High Lua memory (%.1f MB)"):format(memMb))
+            end
         end
 
         local windowOpen = Window and Window.Open ~= false and not Window.Minimized
@@ -41908,20 +43078,38 @@ local function buildUI()
             local fpsDisplay = Runtime.Perf.Fps and string.format("%.0f", Runtime.Perf.Fps) or "--"
             setDebugStatus("FPS", fpsDisplay)
             setDebugStatus("Ping", pingStr)
-            setDebugStatus("LuaMem", string.format("%.1f MB (Peak %.1f)", memMb, Runtime.Perf.PeakLuaMemMb or memMb))
+            setDebugStatus("LuaMem", memMb and string.format("%.1f MB (Peak %.1f)", memMb, Runtime.Perf.PeakLuaMemMb or memMb) or "N/A")
             local activeStr = #activeFeats > 0 and (tostring(#activeFeats) .. " (" .. activeFeats[1] .. (#activeFeats > 1 and ",+" .. (#activeFeats - 1) or "") .. ")") or "0"
             setDebugStatus("ActiveLoops", activeStr)
             setDebugStatus("Workers", tostring(activeWorkers))
+            local snap = Runtime:GetSchedulerSnapshot()
+            setDebugStatus("SchedTasks", ("%d / %d (%.1fms)"):format(snap.ActiveCount, snap.TotalCount, snap.LastFrameMs))
+            setDebugStatus("TaskRuns", tostring(snap.TotalExecutions))
+            setDebugStatus("TaskTime", ("%.2f / %.2f ms"):format(snap.AvgTaskMs, snap.MaxTaskMs))
+            setDebugStatus("SlowTasks", ("%d Slow / %d Ovr"):format(snap.SlowTotal, snap.OverBudgetFrames), snap.SlowTotal > 0 and "Warning" or "Success")
             setDebugStatus("Connections", tostring(connCount))
             setDebugStatus("TrackedObjs", tostring(Discovery:GetTotalTrackedCount()))
+            setDebugStatus("CacheCounts", ("E%d B%d N%d Q%d F%d C%d D%d"):format(#Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #Discovery.QuestActors, #Discovery.Fruits, #Discovery.Chests, #Discovery.Drops))
+            setDebugStatus("Processed", tostring(Discovery.LastScanObjectsProcessed or 0))
             setDebugStatus("EspVisuals", tostring(EspEngine:GetActiveCount()))
             setDebugStatus("ScanState", Discovery.LastScanState or "Idle", Discovery.IsScanning and "Warning" or "Info")
             setDebugStatus("LastScan", Discovery.LastScanAt > 0 and ("%d ms (%s)"):format(Discovery.LastScanDurationMs or 0, Discovery.LastScanSummary or "") or "Not Scanned")
+            setDebugStatus("ExecCaps", Compat.GetCapsSummary())
             setDebugStatus("Errors", tostring(Runtime.ErrorCount), errTone)
             local warnCount = #Runtime.PerfWarnings
             local warnLabel = (warnCount > 0 and (warnCount .. " Warn") or "OK") .. (Runtime.Perf.Throttled and " [Throttled]" or "")
             setDebugStatus("PerfWarn", warnLabel, (warnCount > 0 or Runtime.Perf.Throttled) and "Warning" or "Success")
             setDebugStatus("LastError", Runtime.LastError)
+
+            local sParts = {}
+            for _, r in ipairs(snap.Rows) do
+                table.insert(sParts, r.Task .. ":" .. r.Runs .. ":" .. r.State)
+            end
+            local schedSig = table.concat(sParts, "|")
+            if schedSig ~= lastSchedSig then
+                lastSchedSig = schedSig
+                schedulerTable:SetRows(snap.Rows)
+            end
 
             local warnText = Runtime:GetPerfWarningsText()
             if warnText ~= lastPerfWarnSig then
@@ -42102,6 +43290,7 @@ local function buildUI()
         lastLootSig = nil
         lastDebugLogSig = nil
         lastPerfWarnSig = nil
+        lastSchedSig = nil
         dirtyLootTable = true
         uiRefs._lastTpSig = nil
         dirtyTables.Home = true
@@ -42140,7 +43329,7 @@ local function buildUI()
         if refreshDropdownIfChanged("island", islandDropdown, Discovery:GetUniqueNames(Discovery.Islands)) then
             State.SelectedIsland = islandDropdown:Get()
         end
-        if refreshDropdownIfChanged("npc", npcDropdown, Discovery:GetUniqueNames(Discovery.Npcs)) then
+        if refreshDropdownIfChanged("npc", npcDropdown, Discovery:GetUniqueNames(getCombinedNpcs())) then
             State.SelectedNpc = npcDropdown:Get()
         end
 
@@ -42160,8 +43349,8 @@ local function buildUI()
         syncPlayerTables()
         syncDebugTables()
 
-        local summary = ("%dE %dB %dN %dF %dC"):format(
-            #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #Discovery.Fruits, #Discovery.Chests
+        local summary = ("%dE %dB %dN %dQ %dF %dC"):format(
+            #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #(Discovery.QuestActors or {}), #Discovery.Fruits, #Discovery.Chests
         )
         State.DiscoveryStatusText = summary
         uiRefs.SetStatus("Discovery", summary, "Success")
@@ -42231,7 +43420,26 @@ local function buildUI()
             if not hum or Runtime.Destroyed then
                 return
             end
-            local function syncHealth()
+            local lastHealthUiAt = 0
+            local trailingScheduled = false
+            local function syncHealth(forceImmediate)
+                if Runtime.Destroyed then
+                    return
+                end
+                local now = os.clock()
+                if not forceImmediate and (now - lastHealthUiAt) < 0.12 then
+                    if not trailingScheduled then
+                        trailingScheduled = true
+                        task.delay(0.12, function()
+                            trailingScheduled = false
+                            if not Runtime.Destroyed and hum and hum.Parent then
+                                syncHealth(true)
+                            end
+                        end)
+                    end
+                    return
+                end
+                lastHealthUiAt = now
                 local hp = math.floor(hum.Health + 0.5)
                 local maxHp = math.max(math.floor(hum.MaxHealth + 0.5), 1)
                 local hpText = ("%d / %d"):format(hp, maxHp)
@@ -42239,9 +43447,13 @@ local function buildUI()
                 uiRefs.SetStatus("Health", hpText, hpTone)
                 setPlayerStatus("Health", hpText, hpTone)
             end
-            syncHealth()
-            Runtime:TrackConnection("MainCharUI", hum.HealthChanged:Connect(syncHealth))
-            Runtime:TrackConnection("MainCharUI", hum:GetPropertyChangedSignal("MaxHealth"):Connect(syncHealth))
+            syncHealth(true)
+            Runtime:TrackConnection("MainCharUI", hum.HealthChanged:Connect(function()
+                syncHealth(false)
+            end))
+            Runtime:TrackConnection("MainCharUI", hum:GetPropertyChangedSignal("MaxHealth"):Connect(function()
+                syncHealth(false)
+            end))
         end)
     end
     Runtime:OnCharacter(bindCharacterStatus)
@@ -42259,40 +43471,48 @@ local function buildUI()
         end
     end)
 
-    -- Shared single frame counter + adaptive telemetry loop (FPS, Island, Level, Boss, Home, Server, Debug)
-    local frameCounter = 0
-    Runtime:TrackConnection("PerfTelemetry", RunService.RenderStepped:Connect(function()
-        frameCounter += 1
-    end))
-    Runtime:Spawn("MainIslandSync", function()
-        local lastTick = os.clock()
-        while not Runtime.Destroyed do
-            local waitStep = math.max(tonumber(State.TelemetryInterval) or 1.0, 0.5) * Runtime:GetThrottleFactor()
-            task.wait(waitStep)
-            local now = os.clock()
-            local dt = math.max(now - lastTick, 0.05)
-            local fps = frameCounter / dt
-            frameCounter = 0
-            lastTick = now
-            if not Runtime.Destroyed then
-                if Discovery.LastScanAt > 0 then
-                    Discovery:UpdateCurrentIsland()
-                    if Window and Window.Open ~= false and not Window.Minimized then
-                        uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
-                        uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
-                        if isTabVisible(TabBosses) or isTabVisible(TabHome) or Runtime:IsEnabled("AutoBoss") then
-                            if uiRefs.UpdateBossUI then
-                                uiRefs.UpdateBossUI(false)
-                            end
-                        end
+    -- Centralized adaptive telemetry & cache maintenance tasks (FPS is measured by Runtime.Scheduler Heartbeat)
+    Runtime:ScheduleTask("MainIslandSync", {
+        Priority = Runtime.Priority.LOW,
+        Interval = 1.0,
+        GetInterval = function()
+            return math.max(tonumber(State.TelemetryInterval) or 1.0, 0.5)
+        end,
+        PauseWhenHidden = true,
+        MobileMultiplier = 1.5,
+        RunImmediately = false,
+        Fn = function()
+            if Runtime.Destroyed then
+                return
+            end
+            if Discovery.LastScanAt > 0 then
+                Discovery:UpdateCurrentIsland()
+                uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
+                uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
+                if isTabVisible(TabBosses) or isTabVisible(TabHome) or Runtime:IsEnabled("AutoBoss") then
+                    if uiRefs.UpdateBossUI then
+                        uiRefs.UpdateBossUI(false)
                     end
                 end
-                if uiRefs.SyncSystemTelemetry then
-                    uiRefs.SyncSystemTelemetry(fps)
-                end
             end
-        end
-    end)
+            if uiRefs.SyncSystemTelemetry then
+                uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps)
+            end
+        end,
+    })
+
+    Runtime:ScheduleTask("CacheMaintenance", {
+        Priority = Runtime.Priority.LOW,
+        Interval = 15.0,
+        PauseWhenHidden = false,
+        MobileMultiplier = 1.5,
+        RunImmediately = false,
+        Fn = function()
+            if not Runtime.Destroyed and Discovery.LastScanAt > 0 and not Discovery.IsScanning then
+                Discovery:PruneStaleCache(true)
+            end
+        end,
+    })
 
     -- Initial batched scan (runs safely after UI mounts)
     Runtime:Spawn("InitialScan", function()
