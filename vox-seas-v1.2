@@ -33532,26 +33532,83 @@ end
 -- ============================================================================
 local Compat = {}
 
+local function lookupGlobalSlot(tbl, name)
+    local t = type(tbl)
+    if t ~= "table" and (not typeof or typeof(tbl) ~= "userdata") then
+        return nil
+    end
+    if t == "table" then
+        local rawVal = rawget(tbl, name)
+        if rawVal ~= nil then
+            return rawVal
+        end
+    end
+    local okIdx, idxVal = pcall(function()
+        return tbl[name]
+    end)
+    if okIdx and idxVal ~= nil then
+        return idxVal
+    end
+    return nil
+end
+
 local function resolveGlobal(...)
-    local env = (type(getgenv) == "function" and pcall(getgenv) and getgenv()) or nil
+    local env = nil
+    if type(getgenv) == "function" then
+        local okEnv, resolvedEnv = pcall(getgenv)
+        if okEnv then
+            env = resolvedEnv
+        end
+    end
+    local fenv = getfenv and getfenv(0) or nil
     for i = 1, select("#", ...) do
         local name = select(i, ...)
-        local fn = nil
-        if type(env) == "table" and rawget(env, name) ~= nil then
-            fn = rawget(env, name)
-        elseif _G and rawget(_G, name) ~= nil then
-            fn = rawget(_G, name)
-        elseif getfenv then
-            local fenv = getfenv(0)
-            if type(fenv) == "table" and rawget(fenv, name) ~= nil then
-                fn = rawget(fenv, name)
-            end
-        end
+        local fn = lookupGlobalSlot(env, name)
+            or lookupGlobalSlot(_G, name)
+            or lookupGlobalSlot(fenv, name)
         if fn ~= nil then
             return fn
         end
     end
     return nil
+end
+
+local CLIPBOARD_WRITER_NAMES = {
+    "setclipboard",
+    "set_clipboard",
+    "to_clipboard",
+    "toclipboard",
+    "setrbxclipboard",
+    "writeclipboard",
+}
+
+local CLIPBOARD_READER_NAMES = {
+    "getclipboard",
+    "get_clipboard",
+    "fromclipboard",
+    "readclipboard",
+}
+
+local function resolveClipboardTableMethod(methodName)
+    local clipTbl = resolveGlobal("Clipboard", "clipboard")
+    if type(clipTbl) == "table" or typeof(clipTbl) == "userdata" then
+        local fn = lookupGlobalSlot(clipTbl, methodName)
+        if type(fn) == "function" then
+            return fn
+        end
+    end
+    return nil
+end
+
+local function sanitizeClipboardText(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+    return (text:gsub("%z", ""))
+end
+
+local function canonicalizeLineEndings(text)
+    return (text:gsub("\r\n", "\n"):gsub("\r", "\n"))
 end
 
 Compat._fn = {
@@ -33567,7 +33624,10 @@ Compat._fn = {
     fireclickdetector = resolveGlobal("fireclickdetector", "fire_click_detector"),
     firesignal = resolveGlobal("firesignal", "fire_signal"),
     getconnections = resolveGlobal("getconnections"),
-    setclipboard = resolveGlobal("setclipboard", "toclipboard"),
+    setclipboard = resolveGlobal("setclipboard", "set_clipboard", "to_clipboard", "toclipboard", "setrbxclipboard", "writeclipboard")
+        or resolveClipboardTableMethod("set"),
+    getclipboard = resolveGlobal("getclipboard", "get_clipboard", "fromclipboard", "readclipboard")
+        or resolveClipboardTableMethod("get"),
     setfpscap = resolveGlobal("setfpscap"),
     isrbxactive = resolveGlobal("isrbxactive"),
     mouse1click = resolveGlobal("mouse1click", "mouse_1_click"),
@@ -33602,6 +33662,7 @@ Compat.Caps = {
     firesignal = type(Compat._fn.firesignal) == "function",
     getconnections = type(Compat._fn.getconnections) == "function",
     setclipboard = type(Compat._fn.setclipboard) == "function",
+    getclipboard = type(Compat._fn.getclipboard) == "function",
     setfpscap = type(Compat._fn.setfpscap) == "function",
     isrbxactive = type(Compat._fn.isrbxactive) == "function",
     mouse1click = type(Compat._fn.mouse1click) == "function",
@@ -33670,16 +33731,160 @@ function Compat.GetUiParent()
     return lp and lp:FindFirstChildOfClass("PlayerGui") or nil
 end
 
-function Compat.SetClipboard(text)
-    if not Compat._fn.setclipboard then
-        return false, "setclipboard not supported by executor"
+function Compat.GetClipboardApis()
+    local writers, readers = {}, {}
+    local seenWriters, seenReaders = {}, {}
+
+    local function pushUnique(list, seen, name, fn)
+        if type(fn) == "function" and not seen[fn] then
+            seen[fn] = true
+            table.insert(list, { Name = name, Fn = fn })
+        end
     end
-    local ok, err = pcall(Compat._fn.setclipboard, tostring(text))
-    if not ok then
-        return false, tostring(err)
+
+    for _, name in ipairs(CLIPBOARD_WRITER_NAMES) do
+        pushUnique(writers, seenWriters, name, resolveGlobal(name))
     end
-    return true, nil
+    pushUnique(writers, seenWriters, "Clipboard.set", resolveClipboardTableMethod("set"))
+
+    for _, name in ipairs(CLIPBOARD_READER_NAMES) do
+        pushUnique(readers, seenReaders, name, resolveGlobal(name))
+    end
+    pushUnique(readers, seenReaders, "Clipboard.get", resolveClipboardTableMethod("get"))
+
+    Compat._fn.setclipboard = writers[1] and writers[1].Fn or nil
+    Compat._fn.getclipboard = readers[1] and readers[1].Fn or nil
+    Compat.Caps.setclipboard = #writers > 0
+    Compat.Caps.getclipboard = #readers > 0
+    return writers, readers
 end
+
+function Compat.GetClipboard()
+    local _, readers = Compat.GetClipboardApis()
+    for _, reader in ipairs(readers) do
+        local ok, value = pcall(reader.Fn)
+        if ok and type(value) == "string" then
+            return true, value, reader.Name
+        end
+    end
+    return false, nil, nil
+end
+
+function Compat.SetClipboard(text)
+    local payload = sanitizeClipboardText(text)
+    if payload == nil then
+        return false, "Clipboard payload must be a string.", {
+            Method = nil,
+            Verified = false,
+            ReadbackApi = nil,
+            SanitizedText = "",
+            ByteLength = 0,
+            Errors = { "invalid payload type: " .. type(text) },
+        }
+    end
+    if payload == "" or not payload:match("%S") then
+        return false, "Clipboard payload is empty.", {
+            Method = nil,
+            Verified = false,
+            ReadbackApi = nil,
+            SanitizedText = "",
+            ByteLength = 0,
+            Errors = { "empty payload" },
+        }
+    end
+
+    local writers, readers = Compat.GetClipboardApis()
+    if #writers == 0 then
+        return false, "Clipboard write API is not available in this executor.", {
+            Method = nil,
+            Verified = false,
+            ReadbackApi = nil,
+            SanitizedText = payload,
+            ByteLength = #payload,
+            Errors = { "no supported clipboard write API found" },
+        }
+    end
+
+    local expectedNorm = canonicalizeLineEndings(payload)
+    local errors = {}
+    local canYield = type(coroutine.isyieldable) ~= "function" or coroutine.isyieldable()
+    local canTaskWait = canYield and type(task) == "table" and type(task.wait) == "function"
+
+    for _, writer in ipairs(writers) do
+        local okCall, ret1, ret2 = pcall(writer.Fn, payload)
+        if not okCall then
+            table.insert(errors, writer.Name .. " error: " .. tostring(ret1))
+        elseif ret1 == false or ret1 == 0 then
+            local reason = (type(ret2) == "string" and ret2 ~= "" and ret2)
+                or (ret1 == 0 and "returned 0" or "returned false")
+            table.insert(errors, writer.Name .. " rejected write (" .. reason .. ")")
+        else
+            local sawWorkingReader = false
+            local readbackMatched = false
+            local readbackApi = nil
+            local mismatchReason = nil
+
+            for _, reader in ipairs(readers) do
+                local okRead, clipVal = pcall(reader.Fn)
+                if okRead and type(clipVal) == "string" then
+                    sawWorkingReader = true
+                    local gotNorm = canonicalizeLineEndings(sanitizeClipboardText(clipVal) or "")
+                    if gotNorm ~= expectedNorm and canTaskWait then
+                        pcall(task.wait, 0.03)
+                        local okRetry, retryVal = pcall(reader.Fn)
+                        if okRetry and type(retryVal) == "string" then
+                            clipVal = retryVal
+                            gotNorm = canonicalizeLineEndings(sanitizeClipboardText(clipVal) or "")
+                        end
+                    end
+                    if gotNorm == expectedNorm then
+                        readbackMatched = true
+                        readbackApi = reader.Name
+                        break
+                    else
+                        mismatchReason = ("%s readback mismatch via %s (expected %d chars, got %d chars)"):format(
+                            writer.Name, reader.Name, #expectedNorm, #gotNorm
+                        )
+                    end
+                end
+            end
+
+            if readbackMatched then
+                return true, nil, {
+                    Method = writer.Name,
+                    Verified = true,
+                    ReadbackApi = readbackApi,
+                    SanitizedText = payload,
+                    ByteLength = #payload,
+                    Errors = errors,
+                }
+            elseif sawWorkingReader then
+                table.insert(errors, mismatchReason or (writer.Name .. " failed clipboard readback check"))
+            else
+                -- Reader API is unavailable or disabled (getclipboard is Niche); do not fabricate readback verification.
+                return true, nil, {
+                    Method = writer.Name,
+                    Verified = false,
+                    ReadbackApi = nil,
+                    SanitizedText = payload,
+                    ByteLength = #payload,
+                    Errors = errors,
+                }
+            end
+        end
+    end
+
+    return false, (#errors > 0 and table.concat(errors, "; ") or "Clipboard write failed."), {
+        Method = nil,
+        Verified = false,
+        ReadbackApi = nil,
+        SanitizedText = payload,
+        ByteLength = #payload,
+        Errors = errors,
+    }
+end
+
+Compat.CopyText = Compat.SetClipboard
 
 function Compat.SetFpsCap(fps)
     if not Compat._fn.setfpscap then
@@ -35924,7 +36129,7 @@ end
 
 function Discovery:BuildReport()
     local lines = {
-        "=== RAZEN HUB — VOX SEAS RUNTIME DISCOVERY REPORT (v2.0) ===",
+        "=== RAZEN HUB - VOX SEAS RUNTIME DISCOVERY REPORT (v2.0) ===",
         ("Executor: %s | Mobile UI: %s"):format(Compat.GetExecutorName(), tostring(Compat.IsMobile())),
         ("PlaceId: %s | JobId: %s"):format(tostring(game.PlaceId), tostring(game.JobId)),
         ("PlayerLevel: %s (%s) | Island: %s"):format(tostring(State.PlayerLevel or "Unverified"), tostring(State.PlayerLevelSource), tostring(State.CurrentIsland)),
@@ -36000,12 +36205,25 @@ function Discovery:BuildReport()
         end
     end
 
-    appendList("Bosses", self.Bosses, function(b) return b.Model:GetFullName() .. " (MaxHP=" .. math.floor(b.Humanoid.MaxHealth) .. ")" end, 25)
-    appendList("Enemies (sample)", self.Enemies, function(e) return e.Model:GetFullName() end, 25)
-    appendList("NPCs (sample)", self.Npcs, function(n) return n.Instance:GetFullName() end, 35)
-    appendList("Fruits", self.Fruits, function(f) return f.Instance:GetFullName() end, 20)
-    appendList("Chests (sample)", self.Chests, function(c) return c.Instance:GetFullName() end, 25)
-    appendList("Drops / Materials", self.Drops, function(d) return d.Instance:GetFullName() end, 25)
+    local function safePath(inst, fallback)
+        if not inst then
+            return fallback or "?"
+        end
+        local okP, path = pcall(function()
+            return inst:GetFullName()
+        end)
+        return okP and tostring(path) or tostring(fallback or "?")
+    end
+
+    appendList("Bosses", self.Bosses, function(b)
+        local maxHp = (b and b.Humanoid) and math.floor(tonumber(b.Humanoid.MaxHealth) or 0) or 0
+        return safePath(b and b.Model, b and b.Name) .. " (MaxHP=" .. maxHp .. ")"
+    end, 25)
+    appendList("Enemies (sample)", self.Enemies, function(e) return safePath(e and e.Model, e and e.Name) end, 25)
+    appendList("NPCs (sample)", self.Npcs, function(n) return safePath(n and n.Instance, n and n.Name) end, 35)
+    appendList("Fruits", self.Fruits, function(f) return safePath(f and f.Instance, f and f.Name) end, 20)
+    appendList("Chests (sample)", self.Chests, function(c) return safePath(c and c.Instance, c and c.Name) end, 25)
+    appendList("Drops / Materials", self.Drops, function(d) return safePath(d and d.Instance, d and d.Name) end, 25)
     appendList("Inventory Tools & Backpack", self.InventoryItems, function(t) return ("[%s] %s (%s, Mastery=%s)"):format(t.Category, t.Item, t.Location, t.Mastery) end, 40)
     appendList("Stored Fruits (Read-Only)", self.StoredFruits, function(sf) return ("[%s] %s"):format(sf.Source, sf.Fruit) end, 25)
     appendList("ProximityPrompts", self.Prompts, function(p) return p.Path .. " (" .. p.Info .. ")" end, 50)
@@ -38316,6 +38534,9 @@ local function buildUI()
     Runtime._onBeforeDestroy = function()
         pcall(Movement.Cancel, Movement)
         pcall(EspEngine.ClearAll, EspEngine)
+        if uiRefs._closeCopyModal then
+            pcall(uiRefs._closeCopyModal)
+        end
     end
 
     local uiRefs = {}
@@ -38345,7 +38566,21 @@ local function buildUI()
         if uiRefs.SetStatus then
             uiRefs.SetStatus("Discovery", "Scanning...", "Warning")
         end
-        Discovery:ScanWorkspace(includeRemotes)
+        local okScan, scanCompleted = pcall(Discovery.ScanWorkspace, Discovery, includeRemotes)
+        if not okScan then
+            local scanErr = tostring(scanCompleted)
+            Runtime:Warn("Discovery", "Workspace scan failed: " .. scanErr)
+            if uiRefs.SetStatus then
+                uiRefs.SetStatus("Discovery", "Scan Failed", "Error")
+            end
+            if notifyUser then
+                Runtime:Notify("Discovery", "Discovery Failed", "Workspace scan failed: " .. scanErr, "Error", 4)
+            end
+            return false
+        end
+        if not scanCompleted then
+            return false
+        end
         if uiRefs.UpdateDiscoveryUI then
             uiRefs.UpdateDiscoveryUI()
         end
@@ -38360,20 +38595,422 @@ local function buildUI()
                 4
             )
         end
+        return true
+    end
+
+    local copyTextWithFeedback
+
+    local function showCopyFallbackModal(itemTitle, payload, failureReason, retryOpts)
+        if uiRefs._closeCopyModal then
+            pcall(uiRefs._closeCopyModal)
+        end
+
+        local host = (typeof(Window.Body) == "Instance" and Window.Body)
+            or (typeof(Window.Gui) == "Instance" and Window.Gui)
+            or Compat.GetUiParent()
+        if not host then
+            return nil
+        end
+
+        local isMobile = Compat.IsMobile()
+        local textService = Compat.GetService("TextService")
+        local _, nlCount = payload:gsub("\n", "\n")
+        local lineCount = nlCount + 1
+        local conns = {}
+        local closed = false
+
+        local backdrop = Instance.new("TextButton")
+        backdrop.Name = "RazenCopyFallbackModal"
+        backdrop.Size = UDim2.fromScale(1, 1)
+        backdrop.BackgroundColor3 = Color3.new(0, 0, 0)
+        backdrop.BackgroundTransparency = 0.38
+        backdrop.BorderSizePixel = 0
+        backdrop.Text = ""
+        backdrop.AutoButtonColor = false
+        backdrop.Active = true
+        backdrop.ZIndex = 60
+        backdrop.Parent = host
+
+        local card = Instance.new("TextButton")
+        card.Name = "Card"
+        card.AnchorPoint = Vector2.new(0.5, 0.5)
+        card.Position = UDim2.fromScale(0.5, 0.5)
+        card.Size = UDim2.fromOffset(520, 360)
+        card.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+        card.BorderSizePixel = 0
+        card.Text = ""
+        card.AutoButtonColor = false
+        card.Active = true
+        card.ClipsDescendants = true
+        card.ZIndex = 61
+        card.Parent = backdrop
+
+        local cardCorner = Instance.new("UICorner")
+        cardCorner.CornerRadius = UDim.new(0, 10)
+        cardCorner.Parent = card
+
+        local cardStroke = Instance.new("UIStroke")
+        cardStroke.Color = Color3.fromRGB(54, 54, 54)
+        cardStroke.Thickness = 1
+        cardStroke.Parent = card
+
+        local topAccent = Instance.new("Frame")
+        topAccent.Size = UDim2.new(1, 0, 0, 2)
+        topAccent.BackgroundColor3 = Color3.fromRGB(240, 176, 108)
+        topAccent.BorderSizePixel = 0
+        topAccent.ZIndex = 62
+        topAccent.Parent = card
+
+        local titleLabel = Instance.new("TextLabel")
+        titleLabel.Position = UDim2.fromOffset(14, 10)
+        titleLabel.Size = UDim2.new(1, -54, 0, 20)
+        titleLabel.BackgroundTransparency = 1
+        titleLabel.Font = Enum.Font.GothamBold
+        titleLabel.Text = "Manual Copy - " .. tostring(itemTitle)
+        titleLabel.TextSize = 15
+        titleLabel.TextColor3 = Color3.fromRGB(245, 245, 245)
+        titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+        titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+        titleLabel.ZIndex = 62
+        titleLabel.Parent = card
+
+        local closeX = Instance.new("TextButton")
+        closeX.Name = "CloseX"
+        closeX.Position = UDim2.new(1, -40, 0, 8)
+        closeX.Size = UDim2.fromOffset(28, 28)
+        closeX.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+        closeX.BorderSizePixel = 0
+        closeX.Font = Enum.Font.GothamBold
+        closeX.Text = "X"
+        closeX.TextSize = 12
+        closeX.TextColor3 = Color3.fromRGB(220, 220, 220)
+        closeX.AutoButtonColor = true
+        closeX.ZIndex = 62
+        closeX.Parent = card
+        local closeXCorner = Instance.new("UICorner")
+        closeXCorner.CornerRadius = UDim.new(0, 6)
+        closeXCorner.Parent = closeX
+
+        local warnLabel = Instance.new("TextLabel")
+        warnLabel.Position = UDim2.fromOffset(14, 32)
+        warnLabel.Size = UDim2.new(1, -28, 0, 28)
+        warnLabel.BackgroundTransparency = 1
+        warnLabel.Font = Enum.Font.Gotham
+        warnLabel.Text = "Clipboard copy failed. Your executor may not support clipboard access."
+        warnLabel.TextSize = 12
+        warnLabel.TextWrapped = true
+        warnLabel.TextColor3 = Color3.fromRGB(240, 176, 108)
+        warnLabel.TextXAlignment = Enum.TextXAlignment.Left
+        warnLabel.TextYAlignment = Enum.TextYAlignment.Top
+        warnLabel.ZIndex = 62
+        warnLabel.Parent = card
+
+        local reasonShort = (type(failureReason) == "string" and failureReason ~= "") and (" | " .. failureReason) or ""
+        if #reasonShort > 64 then
+            reasonShort = reasonShort:sub(1, 61) .. "..."
+        end
+
+        local statusLabel = Instance.new("TextLabel")
+        statusLabel.Position = UDim2.fromOffset(14, 62)
+        statusLabel.Size = UDim2.new(1, -28, 0, 18)
+        statusLabel.BackgroundTransparency = 1
+        statusLabel.Font = Enum.Font.Gotham
+        statusLabel.Text = ("%d chars | %d lines%s"):format(#payload, lineCount, reasonShort)
+        statusLabel.TextSize = 11
+        statusLabel.TextColor3 = Color3.fromRGB(165, 165, 165)
+        statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+        statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+        statusLabel.ZIndex = 62
+        statusLabel.Parent = card
+
+        local boxContainer = Instance.new("Frame")
+        boxContainer.Position = UDim2.fromOffset(12, 84)
+        boxContainer.Size = UDim2.new(1, -24, 1, -134)
+        boxContainer.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+        boxContainer.BorderSizePixel = 0
+        boxContainer.ZIndex = 62
+        boxContainer.Parent = card
+        local boxContainerCorner = Instance.new("UICorner")
+        boxContainerCorner.CornerRadius = UDim.new(0, 6)
+        boxContainerCorner.Parent = boxContainer
+        local boxContainerStroke = Instance.new("UIStroke")
+        boxContainerStroke.Color = Color3.fromRGB(38, 38, 38)
+        boxContainerStroke.Thickness = 1
+        boxContainerStroke.Parent = boxContainer
+
+        local scroller = Instance.new("ScrollingFrame")
+        scroller.Position = UDim2.fromOffset(4, 4)
+        scroller.Size = UDim2.new(1, -8, 1, -8)
+        scroller.BackgroundTransparency = 1
+        scroller.BorderSizePixel = 0
+        scroller.ScrollBarThickness = isMobile and 6 or 4
+        scroller.ScrollBarImageColor3 = Color3.fromRGB(140, 140, 140)
+        scroller.ScrollingDirection = Enum.ScrollingDirection.Y
+        scroller.AutomaticCanvasSize = Enum.AutomaticSize.None
+        scroller.ElasticBehavior = Enum.ElasticBehavior.Never
+        scroller.CanvasSize = UDim2.fromOffset(0, 200)
+        scroller.ZIndex = 63
+        scroller.Parent = boxContainer
+
+        local box = Instance.new("TextBox")
+        box.Name = "ManualCopyTextBox"
+        box.Position = UDim2.fromOffset(2, 2)
+        box.Size = UDim2.new(1, -12, 0, 200)
+        box.BackgroundTransparency = 1
+        box.BorderSizePixel = 0
+        box.ClearTextOnFocus = false
+        box.TextEditable = false
+        box.Selectable = true
+        box.MultiLine = true
+        box.TextWrapped = true
+        box.TextTruncate = Enum.TextTruncate.None
+        box.RichText = false
+        box.Font = Enum.Font.Code
+        box.TextSize = isMobile and 11 or 12
+        box.TextColor3 = Color3.fromRGB(235, 235, 235)
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.TextYAlignment = Enum.TextYAlignment.Top
+        box.ZIndex = 64
+        box.Parent = scroller
+        box.Text = payload
+
+        if #box.Text < #payload then
+            statusLabel.Text = ("Client UI clipped display at %d/%d chars; Retry Copy or Save/Inspect chunks."):format(#box.Text, #payload)
+            statusLabel.TextColor3 = Color3.fromRGB(240, 176, 108)
+        end
+
+        local footer = Instance.new("Frame")
+        footer.Position = UDim2.new(0, 12, 1, -42)
+        footer.Size = UDim2.new(1, -24, 0, 32)
+        footer.BackgroundTransparency = 1
+        footer.ZIndex = 62
+        footer.Parent = card
+
+        local function makeActionBtn(name, text, posScale, sizeScale, bgColor, textColor)
+            local btn = Instance.new("TextButton")
+            btn.Name = name
+            btn.Position = UDim2.new(posScale, 0, 0, 0)
+            btn.Size = UDim2.new(sizeScale, -4, 1, 0)
+            btn.BackgroundColor3 = bgColor
+            btn.BorderSizePixel = 0
+            btn.Font = Enum.Font.GothamBold
+            btn.Text = text
+            btn.TextSize = 12
+            btn.TextColor3 = textColor
+            btn.AutoButtonColor = true
+            btn.ZIndex = 63
+            btn.Parent = footer
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, 6)
+            c.Parent = btn
+            return btn
+        end
+
+        local selectBtn = makeActionBtn("SelectAll", "Select All", 0, 0.34, Color3.fromRGB(240, 240, 240), Color3.fromRGB(15, 15, 15))
+        local retryBtn = makeActionBtn("RetryCopy", "Retry Copy", 0.35, 0.33, Color3.fromRGB(36, 36, 36), Color3.fromRGB(240, 240, 240))
+        local closeBtn = makeActionBtn("CloseModal", "Close", 0.69, 0.31, Color3.fromRGB(36, 36, 36), Color3.fromRGB(220, 220, 220))
+
+        local function updateCanvas()
+            if closed or not scroller.Parent then
+                return
+            end
+            local viewW = math.max(scroller.AbsoluteSize.X - 14, 180)
+            local viewH = math.max(scroller.AbsoluteSize.Y, 120)
+            local serviceH = 0
+            if textService then
+                local okTs, tsVec = pcall(function()
+                    return textService:GetTextSize(box.Text, box.TextSize, box.Font, Vector2.new(viewW, 1000000))
+                end)
+                if okTs and tsVec then
+                    serviceH = math.ceil(tsVec.Y)
+                end
+            end
+            local boundsH = math.ceil(box.TextBounds.Y)
+            local totalH = math.max(viewH, boundsH + 18, serviceH + 18)
+            box.Size = UDim2.new(1, -12, 0, totalH)
+            scroller.CanvasSize = UDim2.fromOffset(0, totalH + 8)
+        end
+
+        local function fitLayout()
+            if closed or not host.Parent then
+                return
+            end
+            local scale = (Window.Scale and Window.Scale.Scale > 0) and Window.Scale.Scale or 1
+            local abs = host.AbsoluteSize / scale
+            local availX = abs.X > 0 and abs.X or 780
+            local availY = abs.Y > 0 and abs.Y or 540
+            local cardW = math.clamp(math.floor(availX - 24), 280, 620)
+            local cardH = math.clamp(math.floor(availY - 24), 230, 440)
+            card.Size = UDim2.fromOffset(cardW, cardH)
+            updateCanvas()
+        end
+
+        local function closeModal()
+            if closed then
+                return
+            end
+            closed = true
+            for _, c in ipairs(conns) do
+                if c.Connected then
+                    pcall(c.Disconnect, c)
+                end
+            end
+            table.clear(conns)
+            if uiRefs._copyModal == backdrop then
+                uiRefs._copyModal = nil
+                uiRefs._closeCopyModal = nil
+            end
+            if backdrop.Parent then
+                pcall(backdrop.Destroy, backdrop)
+            end
+        end
+
+        uiRefs._copyModal = backdrop
+        uiRefs._closeCopyModal = closeModal
+
+        table.insert(conns, host:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitLayout))
+        table.insert(conns, box:GetPropertyChangedSignal("TextBounds"):Connect(updateCanvas))
+        table.insert(conns, closeX.Activated:Connect(closeModal))
+        table.insert(conns, closeBtn.Activated:Connect(closeModal))
+        table.insert(conns, backdrop.Activated:Connect(closeModal))
+
+        table.insert(conns, selectBtn.Activated:Connect(function()
+            pcall(function()
+                box:CaptureFocus()
+                box.SelectionStart = 1
+                box.CursorPosition = #box.Text + 1
+                task.defer(function()
+                    if not closed and box.Parent then
+                        box.SelectionStart = 1
+                        box.CursorPosition = #box.Text + 1
+                    end
+                end)
+            end)
+            statusLabel.Text = ("Selected all %d chars - press Ctrl+C (Desktop) or tap Copy (Mobile)."):format(#box.Text)
+            statusLabel.TextColor3 = Color3.fromRGB(150, 220, 170)
+        end))
+
+        table.insert(conns, retryBtn.Activated:Connect(function()
+            local okRetry, errRetry, metaRetry = Compat.SetClipboard(payload)
+            if okRetry then
+                closeModal()
+                Runtime:Debug("Clipboard", ("%s retry copy succeeded (%d bytes, api=%s, verified=%s)"):format(
+                    itemTitle,
+                    metaRetry and metaRetry.ByteLength or #payload,
+                    tostring(metaRetry and metaRetry.Method or "unknown"),
+                    tostring(metaRetry and metaRetry.Verified == true)
+                ))
+                Runtime:Notify(
+                    (retryOpts and retryOpts.NotifyCategory) or "Config",
+                    (retryOpts and retryOpts.SuccessTitle) or "Copied",
+                    (retryOpts and retryOpts.SuccessMessage) or (itemTitle .. " copied to clipboard."),
+                    "Success",
+                    3
+                )
+            else
+                statusLabel.Text = "Retry failed: " .. tostring(errRetry or "clipboard unavailable")
+                statusLabel.TextColor3 = Color3.fromRGB(240, 120, 120)
+            end
+        end))
+
+        fitLayout()
+        task.defer(fitLayout)
+        return closeModal
+    end
+
+    local copyState = { Busy = false }
+    copyTextWithFeedback = function(itemTitle, rawText, opts)
+        opts = opts or {}
+        if copyState.Busy then
+            return false, "Clipboard copy already in progress."
+        end
+        copyState.Busy = true
+
+        local function executeCopy()
+            if type(rawText) ~= "string" then
+                local msg = itemTitle .. " failed to generate text."
+                Runtime:Warn("Clipboard", msg)
+                Runtime:Notify("Config", "Copy Failed", msg, "Error", 4)
+                return false, msg
+            end
+
+            local ok, err, meta = Compat.SetClipboard(rawText)
+            if not ok then
+                local errText = tostring(err or "Unknown clipboard error")
+                if meta and meta.ByteLength == 0 then
+                    local emptyMsg = itemTitle .. " is empty; nothing copied."
+                    Runtime:Warn("Clipboard", emptyMsg)
+                    Runtime:Notify("Config", "Copy Failed", emptyMsg, "Warning", 4)
+                    return false, emptyMsg
+                end
+                Runtime:Warn("Clipboard", itemTitle .. " clipboard copy failed: " .. errText)
+                Runtime:Notify(
+                    "Config",
+                    "Clipboard Copy Failed",
+                    "Clipboard copy failed. Your executor may not support clipboard access.",
+                    "Warning",
+                    5
+                )
+                local fallbackText = (meta and meta.SanitizedText and meta.SanitizedText ~= "") and meta.SanitizedText or rawText
+                showCopyFallbackModal(itemTitle, fallbackText, errText, opts)
+                return false, errText
+            end
+
+            if uiRefs._closeCopyModal then
+                pcall(uiRefs._closeCopyModal)
+            end
+            Runtime:Debug("Clipboard", ("%s copied (%d bytes, api=%s, verified=%s%s)"):format(
+                itemTitle,
+                meta and meta.ByteLength or #rawText,
+                tostring(meta and meta.Method or "unknown"),
+                tostring(meta and meta.Verified == true),
+                (meta and meta.ReadbackApi) and (", reader=" .. tostring(meta.ReadbackApi)) or ""
+            ))
+            Runtime:Notify(
+                opts.NotifyCategory or "Config",
+                opts.SuccessTitle or "Copied",
+                opts.SuccessMessage or (itemTitle .. " copied to clipboard."),
+                "Success",
+                3
+            )
+            return true, nil
+        end
+
+        local okExec, res1, res2 = pcall(executeCopy)
+        copyState.Busy = false
+        if not okExec then
+            local fatalErr = tostring(res1)
+            Runtime:Warn("Clipboard", itemTitle .. " unexpected copy error: " .. fatalErr)
+            Runtime:Notify(
+                "Config",
+                "Clipboard Copy Failed",
+                "Clipboard copy failed. Your executor may not support clipboard access.",
+                "Warning",
+                5
+            )
+            if type(rawText) == "string" and rawText:match("%S") then
+                pcall(showCopyFallbackModal, itemTitle, rawText, fatalErr, opts)
+            end
+            return false, fatalErr
+        end
+        return res1, res2
     end
 
     local function copyDiscoveryReport()
         if Discovery.LastScanAt == 0 then
             refreshWorld(true, false)
         end
-        local ok, err = Compat.SetClipboard(Discovery:BuildReport())
-        Runtime:Notify(
-            "Discovery",
-            ok and "Copied" or "Clipboard Unavailable",
-            ok and "Razen Hub discovery report copied to clipboard." or tostring(err),
-            ok and "Success" or "Warning",
-            3
-        )
+        local okBuild, reportText = pcall(Discovery.BuildReport, Discovery)
+        if not okBuild or type(reportText) ~= "string" then
+            local errMsg = okBuild and "Discovery Report returned non-string." or tostring(reportText)
+            Runtime:Warn("Discovery", "BuildReport failed: " .. errMsg)
+            Runtime:Notify("Config", "Report Build Failed", "Could not generate Discovery Report.", "Error", 4)
+            return false, errMsg
+        end
+        return copyTextWithFeedback("Discovery Report", reportText, {
+            SuccessTitle = "Copied",
+            SuccessMessage = "Discovery Report copied to clipboard.",
+        })
     end
 
     -- Create structured 12-tab Razen Hub navigation
@@ -39902,8 +40539,10 @@ local function buildUI()
             Name = "Copy JobId",
             Icon = "copy",
             Callback = function()
-                local ok, err = Compat.SetClipboard(tostring(game.JobId))
-                Runtime:Notify("Config", ok and "JobId Copied" or "Clipboard Unavailable", ok and tostring(game.JobId) or tostring(err), ok and "Success" or "Warning", 3)
+                copyTextWithFeedback("Server JobId", tostring(game.JobId), {
+                    SuccessTitle = "JobId Copied",
+                    SuccessMessage = "Server JobId copied to clipboard: " .. tostring(game.JobId),
+                })
             end,
         },
         {
@@ -40266,13 +40905,15 @@ local function buildUI()
     TabDebug:Section("Diagnostic & Lifecycle Tools")
     TabDebug:ButtonRow({
         { Name = "Scan World & Remotes", Icon = "search", Callback = function() refreshWorld(true, true) end },
-        { Name = "Copy Full Report", Icon = "copy", Callback = copyDiscoveryReport },
+        { Name = "Copy Discovery Report", Icon = "copy", Callback = copyDiscoveryReport },
         {
             Name = "Copy Debug Log",
             Icon = "clipboard",
             Callback = function()
-                local ok, err = Compat.SetClipboard(Runtime:GetDebugReport())
-                Runtime:Notify("Config", ok and "Debug Log Copied" or "Clipboard Unavailable", ok and ("Copied " .. #Runtime.DebugLogs .. " log lines.") or tostring(err), ok and "Success" or "Warning", 3)
+                copyTextWithFeedback("Debug Log", Runtime:GetDebugReport(), {
+                    SuccessTitle = "Debug Log Copied",
+                    SuccessMessage = ("Debug Log copied to clipboard (%d lines)."):format(#Runtime.DebugLogs),
+                })
             end,
         },
         {
