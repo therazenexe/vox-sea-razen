@@ -34475,7 +34475,7 @@ function Runtime:_pumpScheduler()
         if taskObj and taskObj.Enabled then
             if taskObj.FeatureId and (not self:IsEnabled(taskObj.FeatureId) or taskObj.FeatureToken ~= self:GetFeatureToken(taskObj.FeatureId)) then
                 self:UnscheduleTask(id, true)
-            elseif now >= taskObj.NextRunAt then
+            elseif (not taskObj.InFlight) and now >= taskObj.NextRunAt then
                 if taskObj.PauseWhenHidden and uiHidden then
                     taskObj.Paused = true
                     taskObj.PausedReason = "UI Hidden"
@@ -34489,8 +34489,10 @@ function Runtime:_pumpScheduler()
                     end
                     executed += 1
                     local myGen = taskObj.Generation
+                    taskObj.InFlight = true
                     local t0 = os.clock()
                     local ok, waitOverride = pcall(taskObj.Fn, myGen, now)
+                    taskObj.InFlight = false
                     local dtMs = (os.clock() - t0) * 1000
 
                     if self.Destroyed then
@@ -34577,6 +34579,7 @@ function Runtime:ScheduleTask(id, opts)
         Fn = opts.Fn,
         OnStop = opts.OnStop,
         Enabled = true,
+        InFlight = false,
         Paused = false,
         PausedReason = nil,
         NextRunAt = (opts.RunImmediately ~= false) and 0 or (os.clock() + math.max(tonumber(opts.InitialDelay) or tonumber(opts.Interval) or 0.25, 0.01)),
@@ -34703,6 +34706,13 @@ function Runtime:GetActiveWorkerCounts()
         if taskObj.Enabled and not taskObj.Paused then
             byBucket[id] = (byBucket[id] or 0) + 1
             total += 1
+        end
+    end
+    if self._getScannerWorkerCount then
+        local okSw, sw = pcall(self._getScannerWorkerCount)
+        if okSw and type(sw) == "number" and sw > 0 then
+            byBucket.DiscoveryScanner = sw
+            total += sw
         end
     end
     return total, byBucket
@@ -35102,6 +35112,8 @@ local State = {
     PlayerMasteryText = "Unverified",
     CurrentIsland = "Unknown",
     CurrentIslandName = nil,
+    CurrentIslandSource = "None",
+    CurrentIslandConfidence = "None",
     AttributeLocation = nil,
     ProximityIsland = nil,
     IslandConflict = nil,
@@ -35155,8 +35167,12 @@ local ProgressionDB = {
             QuestGiver = "Solmar Island Quest Giver",
             QuestGiverAliases = { "Solmar Island Quest Giver", "Solmar Quest", "Chief Hango" },
             SpecialNpcs = { "Chief Hango", "Crying Girl" },
-            Mobs = { "Cutlass Pirates", "Flint Pirates", "Corrupt Marines" },
-            Bosses = { "Rovan, The Bandit King", "Rovan" },
+            Mobs = {
+                "Cutlass Pirates", "Cutlass Pirate", "Flint Pirates", "Flint Pirate",
+                "Corrupt Marines", "Marine Recruit", "Marine Corporal",
+                "Bandit Raider", "Bandit Thug", "Bandit Enforcer",
+            },
+            Bosses = { "Rovan, The Bandit King", "Bandit King Rovan", "Rovan" },
             SafeZone = false,
         },
         {
@@ -35437,11 +35453,19 @@ local function indexKnownName(map, rawName)
     local norm = ProgressionDB.NormalizeName(rawName)
     if norm ~= "" then
         map[norm] = true
+        local singular = norm:gsub("s$", "")
+        if #singular >= 5 then
+            map[singular] = true
+        end
     end
     for part in string.gmatch(tostring(rawName or ""), "[^/,]+") do
         local np = ProgressionDB.NormalizeName(part)
         if np ~= "" and #np >= 4 then
             map[np] = true
+            local singular = np:gsub("s$", "")
+            if #singular >= 5 then
+                map[singular] = true
+            end
         end
     end
 end
@@ -35471,6 +35495,15 @@ function ProgressionDB.IsKnownBossName(name)
     if KNOWN_BOSS_NAMES[norm] then
         return true
     end
+    local base = norm:gsub("history$", "")
+    if base ~= "" and KNOWN_BOSS_NAMES[base] then
+        return true
+    end
+    for known in pairs(KNOWN_BOSS_NAMES) do
+        if #known >= 5 and string.find(base, known, 1, true) then
+            return true
+        end
+    end
     return false
 end
 
@@ -35479,7 +35512,19 @@ function ProgressionDB.IsKnownMobName(name)
     if norm == "" then
         return false
     end
-    return KNOWN_MOB_NAMES[norm] == true
+    if KNOWN_MOB_NAMES[norm] then
+        return true
+    end
+    local base = norm:gsub("history$", "")
+    if base ~= "" and KNOWN_MOB_NAMES[base] then
+        return true
+    end
+    for known in pairs(KNOWN_MOB_NAMES) do
+        if #known >= 6 and string.find(base, known, 1, true) then
+            return true
+        end
+    end
+    return false
 end
 
 for _, stage in ipairs(ProgressionDB.Islands) do
@@ -35881,6 +35926,15 @@ local Discovery = {
     LastScanDurationMs = 0,
     LastScanObjectsProcessed = 0,
     LastScanState = "Idle",
+    LastScanPhase = "Idle",
+    LastScanProgress = "0 / 0",
+    LastScanCancelled = false,
+    LastScanWasRestarted = false,
+    LiveProcessed = 0,
+    SlowestScanPhase = "None",
+    PhaseDurationsMs = {},
+    UnknownObjectsCount = 0,
+    ActiveScanWorkers = 0,
     LastScanSummary = "Not Scanned",
     IsScanning = false,
     MaxTrackedEnemies = Compat.IsMobile() and 140 or 250,
@@ -35889,6 +35943,7 @@ local Discovery = {
     MaxTrackedQuestActors = 80,
     MaxTrackedUnknown = 60,
     MaxTrackedChests = 120,
+    MaxTrackedQuestCrates = 40,
     MaxTrackedDrops = Compat.IsMobile() and 80 or 180,
     MaxPendingAdds = Compat.IsMobile() and 250 or 400,
     Enemies = {},
@@ -35919,6 +35974,7 @@ local Discovery = {
     _statRefreshScheduled = false,
     _statToken = 0,
     _scanToken = 0,
+    _scanRestartWaitToken = 0,
     _emitToken = 0,
     _updateScheduled = false,
     _updateListeners = {},
@@ -35926,6 +35982,7 @@ local Discovery = {
     _bossListeners = {},
     _pendingAdds = {},
     _pendingRemoves = {},
+    _humanoidPruners = setmetatable({}, { __mode = "k" }),
     _seenFruits = setmetatable({}, { __mode = "k" }),
     _seenChests = setmetatable({}, { __mode = "k" }),
     _seenQuestCrates = setmetatable({}, { __mode = "k" }),
@@ -35944,10 +36001,11 @@ function Discovery:GetLimits()
         MaxQuestActors = mobilePerf and 60 or self.MaxTrackedQuestActors,
         MaxUnknown = mobilePerf and 40 or self.MaxTrackedUnknown,
         MaxChests = mobilePerf and 80 or self.MaxTrackedChests,
+        MaxQuestCrates = mobilePerf and 25 or self.MaxTrackedQuestCrates,
         MaxDrops = mobilePerf and 60 or self.MaxTrackedDrops,
         MaxPendingAdds = mobilePerf and 200 or self.MaxPendingAdds,
-        BatchSize = mobilePerf and math.min(State.ScanBatchSize or 150, 150) or math.max(State.ScanBatchSize or (Compat.IsMobile() and 200 or 400), 50),
-        SliceBudgetSec = mobilePerf and 0.0025 or (Compat.IsMobile() and 0.003 or 0.004),
+        BatchSize = mobilePerf and math.min(State.ScanBatchSize or 200, 200) or math.max(State.ScanBatchSize or (Compat.IsMobile() and 250 or 400), 80),
+        SliceBudgetSec = mobilePerf and 0.0045 or (Compat.IsMobile() and 0.0055 or 0.007),
     }
 end
 
@@ -35963,24 +36021,48 @@ end
 
 function Discovery:PruneStaleCache(emitUpdate)
     local removed = 0
-    local function pruneTracked(entries, getInst)
+    local function pruneTracked(entries, getInst, onPruned)
         for i = #entries, 1, -1 do
-            local inst = getInst(entries[i])
+            local entry = entries[i]
+            local inst = getInst(entry)
             if not inst or not inst.Parent then
                 table.remove(entries, i)
                 removed += 1
+                if onPruned then
+                    onPruned(entry)
+                end
             end
         end
     end
-    pruneTracked(self.Enemies, function(x) return (x.Model and x.Humanoid and x.Humanoid.Health > 0) and x.Model or nil end)
-    pruneTracked(self.Bosses, function(x) return (x.Model and x.Humanoid and x.Humanoid.Health > 0) and x.Model or nil end)
-    pruneTracked(self.Npcs, function(x) return x.Instance end)
-    pruneTracked(self.QuestActors, function(x) return x.Instance end)
-    pruneTracked(self.UnknownHumanoids, function(x) return x.Instance end)
-    pruneTracked(self.Fruits, function(x) return x.Instance end)
-    pruneTracked(self.Chests, function(x) return x.Instance end)
-    pruneTracked(self.QuestCrates, function(x) return x.Instance end)
-    pruneTracked(self.Drops, function(x) return x.Instance end)
+    local function onPrunedHumanoid(entry)
+        local mdl = entry and entry.Model
+        if mdl then
+            local pfn = self._humanoidPruners[mdl]
+            self._humanoidPruners[mdl] = nil
+            self._seenHumanoids[mdl] = nil
+            if pfn then
+                pcall(pfn, false)
+            end
+        end
+    end
+    pruneTracked(self.Enemies, function(x) return (x.Model and x.Humanoid and x.Humanoid.Parent and x.Humanoid.Health > 0) and x.Model or nil end, onPrunedHumanoid)
+    pruneTracked(self.Bosses, function(x) return (x.Model and x.Humanoid and x.Humanoid.Parent and x.Humanoid.Health > 0) and x.Model or nil end, onPrunedHumanoid)
+    pruneTracked(self.Npcs, function(x) return x.Instance end, function(x) if x.Instance then self._seenNpcs[x.Instance] = nil end end)
+    pruneTracked(self.QuestActors, function(x) return x.Instance end, function(x) if x.Instance then self._seenNpcs[x.Instance] = nil end end)
+    pruneTracked(self.UnknownHumanoids, function(x) return x.Instance end, function(x) if x.Instance then self._seenUnknown[x.Instance] = nil end end)
+    pruneTracked(self.Fruits, function(x) return x.Instance end, function(x) if x.Instance then self._seenFruits[x.Instance] = nil end end)
+    pruneTracked(self.Chests, function(x) return x.Instance end, function(x) if x.Instance then self._seenChests[x.Instance] = nil end end)
+    pruneTracked(self.QuestCrates, function(x) return x.Instance end, function(x) if x.Instance then self._seenQuestCrates[x.Instance] = nil end end)
+    pruneTracked(self.Drops, function(x) return x.Instance end, function(x) if x.Instance then self._seenDrops[x.Instance] = nil end end)
+
+    -- Clear dangling _seen keys whose instances were unparented outside tracked lists
+    for _, tbl in ipairs({ self._seenFruits, self._seenChests, self._seenQuestCrates, self._seenDrops, self._seenNpcs, self._seenUnknown }) do
+        for k in pairs(tbl) do
+            if not k or not k.Parent then
+                tbl[k] = nil
+            end
+        end
+    end
     if removed > 0 and emitUpdate then
         self:_emitUpdated()
     end
@@ -35989,9 +36071,12 @@ end
 
 function Discovery:CancelScan()
     self._scanToken += 1
+    self._scanRestartWaitToken += 1
+    self.LastScanCancelled = true
     if self.IsScanning then
         self.IsScanning = false
         self.LastScanState = "Cancelled"
+        self.LastScanPhase = "Cancelled"
         Runtime:Debug("Discovery", "Active scan cancelled")
     end
     table.clear(self._pendingAdds)
@@ -36041,22 +36126,46 @@ local function hasKeyword(str, keywords)
     return false
 end
 
+local function hasWordKeyword(str, keywords)
+    local norm = tostring(str):gsub("(%l)(%u)", "%1 %2"):gsub("(%u)(%u%l)", "%1 %2"):gsub("(%a)(%d)", "%1 %2"):gsub("[^%w]+", " ")
+    local padded = " " .. string.lower(norm) .. " "
+    for _, kw in ipairs(keywords) do
+        if string.find(padded, " " .. kw .. " ", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local BOSS_KEYWORDS = { "boss", "king", "emperor", "admiral", "lord", "titan", "raid", "captain", "chief", "reaper", "pharaoh", "colossus", "forgemaster", "sea beast", "black beard", "wandering soul" }
 local NPC_EXPLICIT_KEYWORDS = { "quest", "giver", "npc", "dealer", "seller", "shop", "blacksmith", "shipwright", "banker", "pawnbroker", "gacha", "trainer", "master", "monk", "traveler" }
 local QUEST_ACTOR_KEYWORDS = { "quest", "giver", "story", "dialog", "dialogue", "guide", "tutor", "mission", "objective" }
+local DUMMY_EXCLUDE_KEYWORDS = { "dummy", "statue", "mannequin", "showcase", "display", "training", "hologram" }
 local NPC_PARENT_HINTS = { "npc", "npcs", "quest", "quests", "shop", "shops", "vendors", "dialogue" }
 local ENEMY_PARENT_HINTS = { "enemy", "enemies", "enemys", "mob", "mobs", "monster", "monsters" }
 local FRUIT_KEYWORDS = { "fruit", "devil", "blox" }
-local CHEST_KEYWORDS = { "chest", "treasure" }
-local QUEST_CRATE_KEYWORDS = { "crate", "cargo", "delivery", "package", "supply", "supplies", "objective", "marker", "waypoint", "questbox", "task", "bundle" }
+local CHEST_KEYWORDS = { "chest", "treasure", "cofre" }
+local QUEST_CRATE_KEYWORDS = { "crate", "cargo", "delivery", "package", "supply", "supplies", "objective", "marker", "waypoint", "questbox", "bundle", "engrenagens" }
+local QUEST_SCENERY_KEYWORDS = { "quest_", "_quest", "engrenagens", "workertools", "palacioquest", "objective", "mission", "questbox" }
 local CHEST_EXCLUDE_KEYWORDS = { "chestplate", "torso", "ribcage", "armor", "dummy" }
 local DROP_KEYWORDS = { "drop", "material", "ore", "scrap", "shard", "core", "essence", "fragment", "gem", "bone", "wood", "leather", "powder", "fang", "scale", "pearl", "coin", "orb", "loot" }
 local DROP_PARENT_HINTS = { "drop", "drops", "droppedtools", "loot", "material", "materials", "pickups" }
 local ISLAND_KEYWORDS = { "island", "isle", "town", "village", "castle", "fortress", "kingdom", "marine", "pirate", "arena", "harbor", "port", "jungle", "desert", "snow", "mountain", "temple", "bastion", "dunes", "park", "prison", "windhaven", "neruvia", "vulcan", "shipwreck", "fleet", "solmar", "forbidden", "valoria", "rustfall", "skull", "circus", "frost" }
 local ISLAND_CONTAINER_FOLDERS = { map = true, areas = true, islands = true, zones = true, regions = true, locations = true, world = true, sea = true }
-local ISLAND_EXCLUDE_KEYWORDS = { "ambient", "sound", "sounds", "audio", "music", "sfx", "vfx", "effect", "effects", "particle", "particles", "light", "lighting", "sky", "cloud", "weather", "water", "ignore", "camera", "barrier", "border", "decor", "prop", "props", "playability", "enemys", "droppedtools" }
+local ISLAND_EXCLUDE_KEYWORDS = { "ambient", "sound", "sounds", "audio", "music", "sfx", "vfx", "effect", "effects", "particle", "particles", "light", "lighting", "sky", "cloud", "weather", "water", "ignore", "camera", "barrier", "border", "decor", "prop", "props", "playability", "enemys", "droppedtools", "campfire", "campfires", "torch", "torches", "lantern", "lanterns", "bench", "benches", "tree", "trees", "rock", "rocks", "stone", "stones", "foliage", "grass", "bush", "bushes", "furniture", "chair", "table", "barrel", "crate", "crates", "ocean", "quest", "quests" }
 local LEVEL_STAT_NAMES = { level = true, lvl = true, playerlevel = true }
 local IMMORTAL_HP_THRESHOLD = 5000000
+
+local function isQuestSceneryName(name)
+    if hasKeyword(name, QUEST_SCENERY_KEYWORDS) then
+        return true
+    end
+    local low = string.lower(name)
+    if string.find(low, "quest", 1, true) and not string.find(low, "giver", 1, true) and not string.find(low, "npc", 1, true) then
+        return true
+    end
+    return false
+end
 
 local function getWorkspaceContext(inst)
     local ctx = {
@@ -36097,7 +36206,7 @@ local function getWorkspaceContext(inst)
             ctx.inDroppedTools = true
         elseif low == "chests" or low == "treasurechests" then
             ctx.inChestFolder = true
-        elseif low == "quest" or low == "quests" or low == "objectives" or low == "missions" then
+        elseif low == "quest" or low == "quests" or low == "objectives" or low == "missions" or isQuestSceneryName(cur.Name) then
             ctx.inQuestFolder = true
         elseif low == "map" or low == "areas" or low == "islands" then
             ctx.inMapFolder = true
@@ -36193,8 +36302,11 @@ local function resolveChestTarget(inst, ctx)
     local target = inst
     if inst:IsA("BasePart") and inst.Parent and inst.Parent:IsA("Model") and not inst.Parent:FindFirstChildOfClass("Humanoid") then
         local pName = inst.Parent.Name
-        if hasKeyword(pName, CHEST_KEYWORDS) or hasKeyword(pName, QUEST_CRATE_KEYWORDS) then
+        if hasKeyword(pName, CHEST_KEYWORDS) or hasKeyword(pName, QUEST_CRATE_KEYWORDS) or isQuestSceneryName(pName) then
             target = inst.Parent
+        elseif ctx.inQuestFolder then
+            -- Never emit 3,000+ child brick BaseParts from quest scenery models
+            return nil, nil
         end
     end
     if not (target:IsA("Model") or target:IsA("BasePart")) then
@@ -36204,13 +36316,19 @@ local function resolveChestTarget(inst, ctx)
         return nil, nil
     end
 
-    local isQuestCrate = hasKeyword(target.Name, QUEST_CRATE_KEYWORDS) or ctx.inQuestFolder
+    local isQuestObj = hasKeyword(target.Name, QUEST_CRATE_KEYWORDS) or isQuestSceneryName(target.Name) or ctx.inQuestFolder
     local nameMatch = hasKeyword(target.Name, CHEST_KEYWORDS)
     local parentMatch = ctx.inChestFolder
 
-    if isQuestCrate and (nameMatch or hasKeyword(target.Name, QUEST_CRATE_KEYWORDS) or ctx.inQuestFolder) then
-        if findPrimaryBasePart(target) then
-            return target, "QuestCrate"
+    if isQuestObj then
+        if target:IsA("Model") then
+            if findPrimaryBasePart(target) then
+                return target, "QuestCrate"
+            end
+        elseif target:IsA("BasePart") and not (target.Parent and target.Parent:IsA("Model")) then
+            if target:FindFirstChildOfClass("ProximityPrompt") or target:FindFirstChildOfClass("ClickDetector") or target:FindFirstChildOfClass("TouchTransmitter") then
+                return target, "QuestCrate"
+            end
         end
         return nil, nil
     end
@@ -36218,13 +36336,13 @@ local function resolveChestTarget(inst, ctx)
     if not (nameMatch or parentMatch) then
         return nil, nil
     end
-    if ctx.inIgnoreList and not (target:FindFirstChildWhichIsA("ProximityPrompt", true) or target:FindFirstChildWhichIsA("ClickDetector", true) or target:FindFirstChildWhichIsA("TouchTransmitter", true)) then
-        return nil, nil
-    end
     local hasInteract = target:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
         or target:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
         or target:FindFirstChildWhichIsA("TouchTransmitter", true) ~= nil
-    if not (hasInteract or ctx.inChestFolder or ctx.inPlayability) then
+    if ctx.inIgnoreList and not hasInteract then
+        return nil, nil
+    end
+    if not (hasInteract or ctx.inChestFolder or ctx.inPlayability or (ctx.inMapFolder and target:IsA("Model") and nameMatch)) then
         return nil, nil
     end
     if findPrimaryBasePart(target) then
@@ -36389,10 +36507,12 @@ function Discovery:UpdateCurrentIsland()
     local bestName, bestDist = nil, math.huge
     if root and #self.Islands > 0 then
         for _, isl in ipairs(self.Islands) do
-            local d = (isl.CFrame.Position - root.Position).Magnitude
-            if d < bestDist then
-                bestDist = d
-                bestName = isl.Name
+            if isl.Name and not hasWordKeyword(isl.Name, ISLAND_EXCLUDE_KEYWORDS) then
+                local d = (isl.CFrame.Position - root.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestName = isl.Name
+                end
             end
         end
     end
@@ -36404,20 +36524,34 @@ function Discovery:UpdateCurrentIsland()
 
     if attrLoc then
         State.CurrentIslandName = attrLoc
-        if bestName and bestDist <= 1500 then
-            if ProgressionDB.NameMatches(attrLoc, { bestName }) then
-                State.IslandConflict = nil
-                State.CurrentIsland = ("%s (%.0fm)"):format(attrLoc, bestDist)
-                VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s' matches Prox='%s'"):format(attrSource or "Attr", attrLoc, bestName))
-            else
-                State.IslandConflict = ("%s='%s' vs Prox='%s' (%.0fm)"):format(attrSource or "Attr", attrLoc, bestName, bestDist)
-                State.CurrentIsland = attrLoc .. " [Conflict]"
+        State.CurrentIsland = attrLoc
+        State.CurrentIslandSource = attrSource or "Attribute"
+        if bestName and ProgressionDB.NameMatches(attrLoc, { bestName }) then
+            State.IslandConflict = nil
+            State.CurrentIslandConfidence = "High (Attr + Prox)"
+            VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s' matches Prox='%s' (%.0fm)"):format(State.CurrentIslandSource, attrLoc, bestName, bestDist))
+        elseif bestName and bestDist <= 250 then
+            -- Record secondary landmark disagreement only if close (<250m), keeping authoritative CurrentLocation intact
+            local isVerifiedIsland = false
+            for _, stage in ipairs(ProgressionDB.Islands) do
+                if ProgressionDB.NameMatches(bestName, stage.Aliases) then
+                    isVerifiedIsland = true
+                    break
+                end
+            end
+            if isVerifiedIsland then
+                State.IslandConflict = ("%s='%s' vs Prox='%s' (%.0fm)"):format(State.CurrentIslandSource, attrLoc, bestName, bestDist)
+                State.CurrentIslandConfidence = "High (Attr Priority)"
                 VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", State.IslandConflict)
+            else
+                State.IslandConflict = nil
+                State.CurrentIslandConfidence = "High (Attr)"
+                VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s' (Prox landmark=%s %.0fm)"):format(State.CurrentIslandSource, attrLoc, bestName, bestDist))
             end
         else
             State.IslandConflict = nil
-            State.CurrentIsland = attrLoc .. " [Attr]"
-            VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s'"):format(attrSource or "Attr", attrLoc))
+            State.CurrentIslandConfidence = "High (Attr)"
+            VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("%s='%s'"):format(State.CurrentIslandSource, attrLoc))
         end
         return
     end
@@ -36426,16 +36560,22 @@ function Discovery:UpdateCurrentIsland()
     if not root or #self.Islands == 0 then
         State.CurrentIsland = "Unknown"
         State.CurrentIslandName = nil
+        State.CurrentIslandSource = "None"
+        State.CurrentIslandConfidence = "None"
         VerifyRegistry:Set("CurrentIsland", "UNVERIFIED", #self.Islands == 0 and "No islands discovered" or "Character unspawned")
         return
     end
     if bestName and bestDist <= 1500 then
         State.CurrentIslandName = bestName
-        State.CurrentIsland = ("%s (%.0fm)"):format(bestName, bestDist)
-        VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", "Proximity: " .. bestName)
+        State.CurrentIsland = ("%s (~%.0fm)"):format(bestName, bestDist)
+        State.CurrentIslandSource = "ProximityFallback"
+        State.CurrentIslandConfidence = bestDist <= 300 and "Medium" or "Low"
+        VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", ("ProximityFallback: %s (%.0fm, %s)"):format(bestName, bestDist, State.CurrentIslandConfidence))
     else
         State.CurrentIslandName = nil
         State.CurrentIsland = "Open Sea / Unknown"
+        State.CurrentIslandSource = "ProximityFallback"
+        State.CurrentIslandConfidence = "Low"
         VerifyRegistry:Set("CurrentIsland", "PARTIALLY VERIFIED", "Outside discovered landmarks")
     end
 end
@@ -36793,7 +36933,8 @@ function Discovery:_classifyHumanoid(model, hum, ctx)
     if not model or not model:IsA("Model") or not hum or not hum:IsA("Humanoid") or isPlayerCharacter(model) then
         return nil, nil
     end
-    local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    local root = (hrp and hrp:IsA("BasePart") and hrp) or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
     if not root or not root:IsA("BasePart") then
         return nil, nil
     end
@@ -36805,6 +36946,8 @@ function Discovery:_classifyHumanoid(model, hum, ctx)
     local parentName = model.Parent and model.Parent.Name or ""
     local hasPrompt = model:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
     local hasClick = model:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+    local hasCombatTool = model:FindFirstChildOfClass("Tool") ~= nil
+    local isDummyProp = hasKeyword(model.Name, DUMMY_EXCLUDE_KEYWORDS)
     local inInteractiveContainer = ctx.inNpcFolder or ctx.inIgnoreList
     local inCombatContainer = (ctx.inEnemyFolder or ctx.inBossFolder) and not inInteractiveContainer
     local isQuestActor = (hasKeyword(model.Name, QUEST_ACTOR_KEYWORDS) or ctx.inQuestFolder) and not inCombatContainer
@@ -36812,18 +36955,37 @@ function Discovery:_classifyHumanoid(model, hum, ctx)
     local isKnownMob = ProgressionDB and ProgressionDB.IsKnownMobName and ProgressionDB.IsKnownMobName(model.Name)
     local explicitNpc = hasPrompt or hasClick or inInteractiveContainer or ((not inCombatContainer) and not isKnownBoss and not isKnownMob and (hasKeyword(model.Name, NPC_EXPLICIT_KEYWORDS) or hasKeyword(parentName, NPC_PARENT_HINTS)))
     local maxHp = tonumber(hum.MaxHealth) or 0
-    local isImmortalHp = maxHp >= IMMORTAL_HP_THRESHOLD
+    local curHp = tonumber(hum.Health) or 0
+    local walkSpeed = tonumber(hum.WalkSpeed) or 0
+    -- Multi-signal combat check: never reject real enemies solely because MaxHealth >= 5M (e.g., 10,000,000 HP mobs in Playability.Enemys)
+    local isStationaryProp = root.Anchored and walkSpeed <= 0 and not hasCombatTool and not isKnownMob and not isKnownBoss
+    local hasCombatViability = (curHp > 0 and maxHp > 0)
+        and (not isDummyProp)
+        and (not hasPrompt and not hasClick)
+        and (not isStationaryProp)
+        and (hrp ~= nil or walkSpeed > 0 or hasCombatTool or isKnownMob or isKnownBoss)
 
     if isQuestActor then
         return "QuestActor", root
     elseif explicitNpc and not inCombatContainer then
         return "Npc", root
-    elseif isImmortalHp and not (ctx.inBossFolder or isKnownBoss) then
-        -- Guard against indestructible props/statues/dummies with MaxHP >= 5,000,000 masquerading as bosses
+    elseif isDummyProp or isStationaryProp then
         return "Unknown", root
-    elseif ctx.inBossFolder or isKnownBoss or hasKeyword(model.Name, BOSS_KEYWORDS) or hasKeyword(parentName, { "boss" }) then
+    elseif ctx.inBossFolder then
+        return hasCombatViability and "Boss" or "Unknown", root
+    elseif ctx.inEnemyFolder then
+        if not hasCombatViability then
+            return "Unknown", root
+        end
+        if isKnownBoss or hasWordKeyword(model.Name, BOSS_KEYWORDS) or hasWordKeyword(parentName, { "boss" }) then
+            return "Boss", root
+        end
+        return "Enemy", root
+    elseif maxHp >= IMMORTAL_HP_THRESHOLD and not isKnownBoss then
+        return "Unknown", root
+    elseif (isKnownBoss or hasWordKeyword(model.Name, BOSS_KEYWORDS)) and hasCombatViability then
         return "Boss", root
-    elseif ctx.inEnemyFolder or ctx.inPlayability or isKnownMob then
+    elseif isKnownMob and hasCombatViability then
         return "Enemy", root
     else
         return "Unknown", root
@@ -36857,12 +37019,14 @@ function Discovery:_attachHumanoidLifecycle(model, hum, isBoss)
         self:PruneList(self.Enemies, function(x) return x.Model == model and nil or x.Model end)
         self:PruneList(self.Bosses, function(x) return x.Model == model and nil or x.Model end)
         self._seenHumanoids[model] = nil
+        self._humanoidPruners[model] = nil
         if isBoss and died then
             self._lastBossDefeat = { Name = model.Name, Pos = lastPos, At = os.clock() }
             self:_emitBossEvent("Defeated", model.Name, model)
         end
         self:_emitUpdated()
     end
+    self._humanoidPruners[model] = pruneModel
 
     diedConn = Runtime:TrackConnection("DiscoveryWatchers", hum.Died:Connect(function()
         pruneModel(true)
@@ -36875,17 +37039,43 @@ function Discovery:_attachHumanoidLifecycle(model, hum, isBoss)
 end
 
 function Discovery:ScanWorkspace(includeRemotes, forceRestart)
-    if self.IsScanning then
+    local wasScanning = self.IsScanning or (self.ActiveScanWorkers or 0) > 0
+    if wasScanning then
         if not forceRestart then
             return false, "Scan already in progress"
         end
         self:CancelScan()
+        self._scanRestartWaitToken += 1
+        local myWaitToken = self._scanRestartWaitToken
+        local canYieldWait = type(coroutine.isyieldable) ~= "function" or coroutine.isyieldable()
+        if canYieldWait then
+            for _ = 1, 25 do
+                if (self.ActiveScanWorkers or 0) <= 0 or myWaitToken ~= self._scanRestartWaitToken or Runtime.Destroyed then
+                    break
+                end
+                task.wait()
+            end
+        end
+        if myWaitToken ~= self._scanRestartWaitToken or Runtime.Destroyed then
+            return false, "Scan superseded"
+        end
+    end
+    if self.IsScanning or (self.ActiveScanWorkers or 0) > 0 then
+        return false, "Previous scanner still unwinding"
     end
 
     self._scanToken += 1
     local myToken = self._scanToken
+    self.ActiveScanWorkers = (self.ActiveScanWorkers or 0) + 1
     self.IsScanning = true
-    self.LastScanState = "Scanning..."
+    self.LastScanCancelled = false
+    self.LastScanWasRestarted = wasScanning
+    self.LastScanPhase = "Starting"
+    self.LastScanProgress = "0 / 0"
+    self.LastScanState = "Scanning [Starting]..."
+    self.LiveProcessed = 0
+    self.PhaseDurationsMs = {}
+    self.SlowestScanPhase = "None"
     table.clear(self._pendingAdds)
     table.clear(self._pendingRemoves)
     local scanStart = os.clock()
@@ -36900,124 +37090,263 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         local nextEnemies, nextBosses, nextNpcs, nextQuestActors, nextUnknown = {}, {}, {}, {}, {}
         local nextFruits, nextChests, nextQuestCrates, nextDrops, nextIslands = {}, {}, {}, {}, {}
         local nextPrompts, nextClicks, nextInteractives = {}, {}, {}
-        local seenNpc, seenChest, seenQuestCrate, seenFruit, seenDrop, seenIsland, seenMob, seenUnknown = {}, {}, {}, {}, {}, {}, {}, {}
+        local seenNpc, seenChest, seenQuestCrate, seenFruit, seenDecorFruit, seenDrop, seenIsland, seenMob, seenUnknown = {}, {}, {}, {}, {}, {}, {}, {}, {}
         local decorFruits = 0
+        local unknownObjects = 0
         local processedObjects = 0
+        local phaseDurations = {}
+        local visitedRoots = {}
 
-        local wsDesc = Workspace:GetDescendants()
-        local totalWs = #wsDesc
-        for idx, desc in ipairs(wsDesc) do
-            if myToken ~= self._scanToken or Runtime.Destroyed then
-                return false
+        local function isCancelled()
+            return myToken ~= self._scanToken or Runtime.Destroyed
+        end
+
+        local function tickProgress(phaseName, pendingCount)
+            processedObjects += 1
+            self.LiveProcessed = processedObjects
+            if canYield and ((processedObjects % batchSize == 0) or (os.clock() - sliceStart) >= timeBudgetSec) then
+                local estTotal = processedObjects + (pendingCount or 0)
+                self.LastScanPhase = phaseName
+                self.LastScanProgress = ("%d / %d"):format(processedObjects, estTotal)
+                self.LastScanState = ("Scanning [%s] (%d/%d)"):format(phaseName, processedObjects, estTotal)
+                task.wait()
+                sliceStart = os.clock()
+                if isCancelled() then
+                    return false
+                end
+            end
+            return true
+        end
+
+        local function recordPromptOrClick(desc, hostCtxOverride)
+            if desc:IsA("ProximityPrompt") then
+                if #nextPrompts < (self.MaxTrackedPrompts or 150) then
+                    local info = ("Action='%s' | Obj='%s' | Dist=%.0f | En=%s"):format(
+                        tostring(desc.ActionText or ""),
+                        tostring(desc.ObjectText or ""),
+                        tonumber(desc.MaxActivationDistance) or 0,
+                        tostring(desc.Enabled)
+                    )
+                    table.insert(nextPrompts, { Info = info, Path = desc:GetFullName() })
+                    if #nextInteractives < (self.MaxTrackedInteractives or 200) then
+                        table.insert(nextInteractives, { Type = "ProximityPrompt", Info = info, Path = desc:GetFullName() })
+                    end
+                end
+            elseif desc:IsA("ClickDetector") then
+                if #nextClicks < (self.MaxTrackedClicks or 150) then
+                    local info = ("MaxDist=%.0f"):format(tonumber(desc.MaxActivationDistance) or 0)
+                    table.insert(nextClicks, { Info = info, Path = desc:GetFullName() })
+                    if #nextInteractives < (self.MaxTrackedInteractives or 200) then
+                        table.insert(nextInteractives, { Type = "ClickDetector", Info = info, Path = desc:GetFullName() })
+                    end
+                end
+            end
+            local host = desc.Parent
+            if host and host:IsA("BasePart") and host.Parent and host.Parent:IsA("Model") then
+                host = host.Parent
+            end
+            if host and not seenNpc[host] and not seenMob[host] and not (host:IsA("Model") and isPlayerCharacter(host)) then
+                local hostCtx = hostCtxOverride or getWorkspaceContext(host)
+                if not hostCtx.inPlayerChar and not hostCtx.inSoundOrFxFolder and not resolveChestTarget(host, hostCtx) and not resolveFruitTarget(host, hostCtx) then
+                    local pos = CharacterUtil.GetInstancePosition(host)
+                    if pos then
+                        seenNpc[host] = true
+                        if (hasKeyword(host.Name, QUEST_ACTOR_KEYWORDS) or hostCtx.inQuestFolder) and #nextQuestActors < limits.MaxQuestActors then
+                            table.insert(nextQuestActors, { Name = host.Name, Instance = host, Position = pos, Kind = "QuestActor" })
+                        elseif #nextNpcs < limits.MaxNpcs then
+                            table.insert(nextNpcs, { Name = host.Name, Instance = host, Position = pos, Kind = "Npc" })
+                        end
+                    end
+                end
+            end
+        end
+
+        local function inspectHumanoidModel(model, hum, ctx)
+            local kind, root = self:_classifyHumanoid(model, hum, ctx)
+            if kind == "QuestActor" and not seenNpc[model] and #nextQuestActors < limits.MaxQuestActors then
+                seenNpc[model] = true
+                table.insert(nextQuestActors, { Name = model.Name, Instance = model, Position = root.Position, Kind = "QuestActor" })
+            elseif kind == "Npc" and not seenNpc[model] and #nextNpcs < limits.MaxNpcs then
+                seenNpc[model] = true
+                table.insert(nextNpcs, { Name = model.Name, Instance = model, Position = root.Position, Kind = "Npc" })
+            elseif kind == "Boss" and not seenMob[model] and #nextBosses < limits.MaxBosses then
+                seenMob[model] = true
+                table.insert(nextBosses, { Name = model.Name, Model = model, Humanoid = hum, Root = root, Kind = "Boss" })
+            elseif kind == "Enemy" and hum.Health > 0 and not seenMob[model] and #nextEnemies < limits.MaxEnemies then
+                seenMob[model] = true
+                table.insert(nextEnemies, { Name = model.Name, Model = model, Humanoid = hum, Root = root, Kind = "Enemy" })
+            elseif kind == "Unknown" and not seenUnknown[model] and #nextUnknown < limits.MaxUnknown then
+                seenUnknown[model] = true
+                table.insert(nextUnknown, { Name = model.Name, Instance = model, MaxHealth = math.floor(tonumber(hum.MaxHealth) or 0) })
+            end
+            if kind == "Npc" or kind == "QuestActor" then
+                local pr = model:FindFirstChildWhichIsA("ProximityPrompt", true)
+                if pr then recordPromptOrClick(pr, ctx) end
+                local cd = model:FindFirstChildWhichIsA("ClickDetector", true)
+                if cd then recordPromptOrClick(cd, ctx) end
+            end
+            return kind ~= nil
+        end
+
+        local function inspectWorldCandidate(inst, ctx, allowQuestEntry)
+            local fruitTarget, decorHit = resolveFruitTarget(inst, ctx)
+            if fruitTarget and not seenFruit[fruitTarget] then
+                seenFruit[fruitTarget] = true
+                table.insert(nextFruits, { Name = fruitTarget.Name, Instance = fruitTarget, Kind = "Fruit" })
+                return "Fruit"
+            elseif decorHit and not fruitTarget then
+                local decorKey = (inst:IsA("BasePart") and inst.Parent and inst.Parent:IsA("Model")) and inst.Parent or inst
+                if not seenDecorFruit[decorKey] then
+                    seenDecorFruit[decorKey] = true
+                    decorFruits += 1
+                end
+                return "DecorFruit"
+            end
+            local chestTarget, chestKind = resolveChestTarget(inst, ctx)
+            if chestTarget and chestKind == "Chest" and not seenChest[chestTarget] and #nextChests < limits.MaxChests then
+                local base = findPrimaryBasePart(chestTarget)
+                if base then
+                    seenChest[chestTarget] = true
+                    table.insert(nextChests, { Name = chestTarget.Name, Instance = chestTarget, BasePart = base, Kind = "Chest" })
+                    return "Chest"
+                end
+            elseif chestTarget and chestKind == "QuestCrate" then
+                if allowQuestEntry and not seenQuestCrate[chestTarget] and #nextQuestCrates < limits.MaxQuestCrates then
+                    seenQuestCrate[chestTarget] = true
+                    table.insert(nextQuestCrates, { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" })
+                else
+                    unknownObjects += 1
+                end
+                return "QuestCrate"
+            elseif not chestTarget and #nextDrops < limits.MaxDrops then
+                local dropTarget = resolveDropTarget(inst, ctx, true)
+                if dropTarget and not seenDrop[dropTarget] then
+                    local base = findPrimaryBasePart(dropTarget)
+                    if base then
+                        seenDrop[dropTarget] = true
+                        table.insert(nextDrops, { Name = dropTarget.Name, Instance = dropTarget, BasePart = base, Kind = "Drop" })
+                        return "Drop"
+                    end
+                end
+            end
+            return nil
+        end
+
+        local STATIC_PROP_FOLDERS = { "campfire", "campfires", "trees", "rocks", "foliage", "bushes", "grass", "lighting", "clouds", "weather", "water", "debris" }
+        local function scanSubtree(rootInstances, phaseName, opts)
+            opts = opts or {}
+            local t0 = os.clock()
+            self.LastScanPhase = phaseName
+            local stack = {}
+            for i = #rootInstances, 1, -1 do
+                local rootInst = rootInstances[i]
+                if rootInst and rootInst.Parent and not (opts.skipVisited and visitedRoots[rootInst]) then
+                    table.insert(stack, rootInst)
+                end
             end
 
-            processedObjects += 1
-            if not FAST_IGNORE_CLASSES[desc.ClassName] then
-                local ctx = getWorkspaceContext(desc)
-                if not ctx.inPlayerChar and not ctx.inSoundOrFxFolder then
-                    if desc:IsA("Humanoid") then
-                        local model = desc.Parent
-                        local kind, root = self:_classifyHumanoid(model, desc, ctx)
-                        if kind == "QuestActor" and not seenNpc[model] and #nextQuestActors < limits.MaxQuestActors then
-                            seenNpc[model] = true
-                            table.insert(nextQuestActors, { Name = model.Name, Instance = model, Position = root.Position, Kind = "QuestActor" })
-                        elseif kind == "Npc" and not seenNpc[model] and #nextNpcs < limits.MaxNpcs then
-                            seenNpc[model] = true
-                            table.insert(nextNpcs, { Name = model.Name, Instance = model, Position = root.Position, Kind = "Npc" })
-                        elseif kind == "Boss" and not seenMob[model] and #nextBosses < limits.MaxBosses then
-                            seenMob[model] = true
-                            table.insert(nextBosses, { Name = model.Name, Model = model, Humanoid = desc, Root = root, Kind = "Boss" })
-                        elseif kind == "Enemy" and desc.Health > 0 and not seenMob[model] and #nextEnemies < limits.MaxEnemies then
-                            seenMob[model] = true
-                            table.insert(nextEnemies, { Name = model.Name, Model = model, Humanoid = desc, Root = root, Kind = "Enemy" })
-                        elseif kind == "Unknown" and not seenUnknown[model] and #nextUnknown < limits.MaxUnknown then
-                            seenUnknown[model] = true
-                            table.insert(nextUnknown, { Name = model.Name, Instance = model, MaxHealth = math.floor(tonumber(desc.MaxHealth) or 0) })
-                        end
-                    elseif desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") then
-                        if desc:IsA("ProximityPrompt") then
-                            if #nextPrompts < (self.MaxTrackedPrompts or 150) then
-                                local info = ("Action='%s' | Obj='%s' | Dist=%.0f | En=%s"):format(
-                                    tostring(desc.ActionText or ""),
-                                    tostring(desc.ObjectText or ""),
-                                    tonumber(desc.MaxActivationDistance) or 0,
-                                    tostring(desc.Enabled)
-                                )
-                                table.insert(nextPrompts, { Info = info, Path = desc:GetFullName() })
-                                if #nextInteractives < (self.MaxTrackedInteractives or 200) then
-                                    table.insert(nextInteractives, { Type = "ProximityPrompt", Info = info, Path = desc:GetFullName() })
+            local function pushChildren(parent)
+                local children = parent:GetChildren()
+                for i = #children, 1, -1 do
+                    local ch = children[i]
+                    if not FAST_IGNORE_CLASSES[ch.ClassName] and not (opts.skipVisited and visitedRoots[ch]) then
+                        table.insert(stack, ch)
+                    end
+                end
+            end
+
+            while #stack > 0 and not Runtime.Destroyed do
+                local node = table.remove(stack)
+                if not tickProgress(phaseName, #stack) then
+                    return false
+                end
+                if node ~= Workspace.CurrentCamera and node.Name ~= "Terrain" and not FAST_IGNORE_CLASSES[node.ClassName] and not node:IsA("Sound") and not node:IsA("SoundGroup") then
+                    local skipNode = (opts.skipVisited and visitedRoots[node])
+                        or (node:IsA("Model") and isPlayerCharacter(node))
+                        or (node:IsA("Folder") and hasKeyword(node.Name, { "ambientsounds", "vfx", "fx", "particles", "sounds", "audio", "music", "sfx" }))
+                    if not skipNode then
+                        if node:IsA("Model") then
+                            local hum = node:FindFirstChildOfClass("Humanoid")
+                            if hum then
+                                local ctx = getWorkspaceContext(node)
+                                if not ctx.inPlayerChar and not ctx.inSoundOrFxFolder then
+                                    inspectHumanoidModel(node, hum, ctx)
+                                end
+                                -- Prune character limbs/accessories automatically
+                            elseif opts.pruneQuestModels and (isQuestSceneryName(node.Name) or hasKeyword(node.Name, QUEST_CRATE_KEYWORDS)) then
+                                local ctx = getWorkspaceContext(node)
+                                inspectWorldCandidate(node, ctx, true)
+                                -- Prune quest scenery children (stones, gears, worker tools)
+                            elseif opts.prunePropFolders and hasKeyword(node.Name, STATIC_PROP_FOLDERS) and not hasKeyword(node.Name, CHEST_KEYWORDS) and not hasKeyword(node.Name, FRUIT_KEYWORDS) then
+                                unknownObjects += 1
+                            else
+                                local directKind = nil
+                                if hasKeyword(node.Name, FRUIT_KEYWORDS) or hasKeyword(node.Name, CHEST_KEYWORDS) or hasKeyword(node.Name, DROP_KEYWORDS) then
+                                    local ctx = getWorkspaceContext(node)
+                                    directKind = inspectWorldCandidate(node, ctx, false)
+                                end
+                                if not directKind then
+                                    pushChildren(node)
                                 end
                             end
-                        else
-                            if #nextClicks < (self.MaxTrackedClicks or 150) then
-                                local info = ("MaxDist=%.0f"):format(tonumber(desc.MaxActivationDistance) or 0)
-                                table.insert(nextClicks, { Info = info, Path = desc:GetFullName() })
-                                if #nextInteractives < (self.MaxTrackedInteractives or 200) then
-                                    table.insert(nextInteractives, { Type = "ClickDetector", Info = info, Path = desc:GetFullName() })
+                        elseif node:IsA("Tool") then
+                            local ctx = getWorkspaceContext(node)
+                            if not ctx.inPlayerChar then
+                                inspectWorldCandidate(node, ctx, false)
+                            end
+                        elseif node:IsA("ProximityPrompt") or node:IsA("ClickDetector") then
+                            recordPromptOrClick(node)
+                        elseif node:IsA("Folder") then
+                            if opts.pruneQuestFolders and (isQuestSceneryName(node.Name) or hasKeyword(node.Name, { "quest", "quests", "objectives", "missions" })) and not hasKeyword(node.Name, { "questgiver", "questgivers", "npc", "npcs" }) then
+                                unknownObjects += 1
+                                -- Skip large quest prop folders inside Map unless NPC container
+                            elseif opts.prunePropFolders and hasKeyword(node.Name, STATIC_PROP_FOLDERS) then
+                                unknownObjects += 1
+                            else
+                                pushChildren(node)
+                            end
+                        elseif node:IsA("BasePart") then
+                            local children = node:GetChildren()
+                            local hasRelevantChild = false
+                            for _, ch in ipairs(children) do
+                                if ch:IsA("ProximityPrompt") or ch:IsA("ClickDetector") or ch:IsA("TouchTransmitter") or ch:IsA("Humanoid") then
+                                    hasRelevantChild = true
+                                    break
                                 end
                             end
-                        end
-                        local host = desc.Parent
-                        if host and host:IsA("BasePart") and host.Parent and host.Parent:IsA("Model") then
-                            host = host.Parent
-                        end
-                        if host and not seenNpc[host] and not seenMob[host] and not (host:IsA("Model") and isPlayerCharacter(host)) then
-                            local hostCtx = (host == desc.Parent and ctx) or getWorkspaceContext(host)
-                            if not hostCtx.inPlayerChar and not hostCtx.inSoundOrFxFolder and not resolveChestTarget(host, hostCtx) and not resolveFruitTarget(host, hostCtx) then
-                                local pos = CharacterUtil.GetInstancePosition(host)
-                                if pos then
-                                    seenNpc[host] = true
-                                    if (hasKeyword(host.Name, QUEST_ACTOR_KEYWORDS) or hostCtx.inQuestFolder) and #nextQuestActors < limits.MaxQuestActors then
-                                        table.insert(nextQuestActors, { Name = host.Name, Instance = host, Position = pos, Kind = "QuestActor" })
-                                    elseif #nextNpcs < limits.MaxNpcs then
-                                        table.insert(nextNpcs, { Name = host.Name, Instance = host, Position = pos, Kind = "Npc" })
+                            local nameRelevant = hasKeyword(node.Name, FRUIT_KEYWORDS)
+                                or hasKeyword(node.Name, CHEST_KEYWORDS)
+                                or hasKeyword(node.Name, DROP_KEYWORDS)
+                            if hasRelevantChild or nameRelevant or opts.inspectAllParts then
+                                local ctx = getWorkspaceContext(node)
+                                if not ctx.inPlayerChar and not ctx.inSoundOrFxFolder then
+                                    local matched = inspectWorldCandidate(node, ctx, not opts.pruneQuestModels)
+                                    if not matched then
+                                        for _, ch in ipairs(children) do
+                                            if ch:IsA("ProximityPrompt") or ch:IsA("ClickDetector") then
+                                                recordPromptOrClick(ch, ctx)
+                                            end
+                                        end
                                     end
                                 end
                             end
-                        end
-                    elseif desc:IsA("Model") or desc:IsA("BasePart") or desc:IsA("Tool") then
-                        local fruitTarget, decorHit = resolveFruitTarget(desc, ctx)
-                        if fruitTarget and not seenFruit[fruitTarget] then
-                            seenFruit[fruitTarget] = true
-                            table.insert(nextFruits, { Name = fruitTarget.Name, Instance = fruitTarget, Kind = "Fruit" })
-                        elseif decorHit and not fruitTarget then
-                            decorFruits += 1
                         else
-                            local chestTarget, chestKind = resolveChestTarget(desc, ctx)
-                            if chestTarget and chestKind == "Chest" and not seenChest[chestTarget] and #nextChests < limits.MaxChests then
-                                local base = findPrimaryBasePart(chestTarget)
-                                if base then
-                                    seenChest[chestTarget] = true
-                                    table.insert(nextChests, { Name = chestTarget.Name, Instance = chestTarget, BasePart = base, Kind = "Chest" })
-                                end
-                            elseif chestTarget and chestKind == "QuestCrate" and not seenQuestCrate[chestTarget] then
-                                seenQuestCrate[chestTarget] = true
-                                table.insert(nextQuestCrates, { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" })
-                            elseif not chestTarget and #nextDrops < limits.MaxDrops then
-                                local dropTarget = resolveDropTarget(desc, ctx, true)
-                                if dropTarget and not seenDrop[dropTarget] then
-                                    local base = findPrimaryBasePart(dropTarget)
-                                    if base then
-                                        seenDrop[dropTarget] = true
-                                        table.insert(nextDrops, { Name = dropTarget.Name, Instance = dropTarget, BasePart = base, Kind = "Drop" })
-                                    end
-                                end
-                            end
+                            pushChildren(node)
                         end
                     end
                 end
             end
 
-            if canYield and ((idx % batchSize == 0) or (os.clock() - sliceStart) >= timeBudgetSec) then
-                self.LastScanState = ("Scanning (%d/%d)"):format(idx, totalWs)
-                task.wait()
-                sliceStart = os.clock()
-            end
+            phaseDurations[phaseName] = (phaseDurations[phaseName] or 0) + math.floor((os.clock() - t0) * 1000 + 0.5)
+            return true
         end
 
+        -- PHASE 1: Islands (Targeted shallow container inspection)
+        local phase1Start = os.clock()
+        self.LastScanPhase = "Islands"
         local function tryAddIsland(inst, label)
             local name = label or (inst and inst.Name) or ""
-            if name == "" or hasKeyword(name, ISLAND_EXCLUDE_KEYWORDS) then
+            if name == "" or hasWordKeyword(name, ISLAND_EXCLUDE_KEYWORDS) then
                 return
             end
             local cf = CharacterUtil.GetInstanceCFrame(inst)
@@ -37035,8 +37364,15 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
             if depth > 2 or not container then
                 return
             end
+            if depth == 1 then
+                local areasSub = container:FindFirstChild("Areas") or container:FindFirstChild("Islands")
+                if areasSub and (areasSub:IsA("Folder") or areasSub:IsA("Model")) then
+                    scanIslandContainer(areasSub, 2)
+                    return
+                end
+            end
             for _, sub in ipairs(container:GetChildren()) do
-                if not hasKeyword(sub.Name, ISLAND_EXCLUDE_KEYWORDS) and not sub:IsA("Sound") and not sub:IsA("SoundGroup") then
+                if not hasWordKeyword(sub.Name, ISLAND_EXCLUDE_KEYWORDS) and not sub:IsA("Sound") and not sub:IsA("SoundGroup") then
                     local subLow = string.lower(sub.Name)
                     if (sub:IsA("Folder") or sub:IsA("Model")) and ISLAND_CONTAINER_FOLDERS[subLow] then
                         scanIslandContainer(sub, depth + 1)
@@ -37054,8 +37390,10 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
             end
         end
 
-        for _, top in ipairs(Workspace:GetChildren()) do
-            if top ~= Workspace.CurrentCamera and top.Name ~= "Terrain" and not hasKeyword(top.Name, ISLAND_EXCLUDE_KEYWORDS) then
+        local wsTop = Workspace:GetChildren()
+        for _, top in ipairs(wsTop) do
+            if isCancelled() then return false end
+            if top ~= Workspace.CurrentCamera and top.Name ~= "Terrain" and not hasWordKeyword(top.Name, ISLAND_EXCLUDE_KEYWORDS) then
                 if top:IsA("SpawnLocation") then
                     tryAddIsland(top, "Spawn: " .. top.Name)
                 elseif (top:IsA("Folder") or top:IsA("Model")) and (ISLAND_CONTAINER_FOLDERS[string.lower(top.Name)] or hasKeyword(top.Name, { "island", "map", "location", "region", "world", "sea", "zone", "area" })) then
@@ -37065,16 +37403,88 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                 end
             end
         end
+        phaseDurations.Islands = math.floor((os.clock() - phase1Start) * 1000 + 0.5)
 
+        -- PHASE 2: Combat Entities (Playability.Enemys, Bosses, Enemies folders)
+        local combatRoots = {}
+        local playability = Workspace:FindFirstChild("Playability")
+        if playability then
+            for _, child in ipairs(playability:GetChildren()) do
+                local low = string.lower(child.Name)
+                if low == "enemys" or low == "enemies" or low == "mobs" or low == "bosses" or low == "boss" or low == "raidbosses" then
+                    visitedRoots[child] = true
+                    table.insert(combatRoots, child)
+                end
+            end
+        end
+        for _, child in ipairs(wsTop) do
+            local low = string.lower(child.Name)
+            if low == "enemys" or low == "enemies" or low == "mobs" or low == "bosses" or low == "boss" or low == "raidbosses" then
+                if not visitedRoots[child] then
+                    visitedRoots[child] = true
+                    table.insert(combatRoots, child)
+                end
+            end
+        end
+        if not scanSubtree(combatRoots, "Combat", { skipVisited = false, inspectAllParts = false }) then
+            return false
+        end
+
+        -- PHASE 3: Interactives, NPCs, DroppedTools, Fruits, Chests & Drops
+        local interactiveRoots = {}
+        if playability then
+            visitedRoots[playability] = true
+            for _, child in ipairs(playability:GetChildren()) do
+                if not visitedRoots[child] then
+                    visitedRoots[child] = true
+                    table.insert(interactiveRoots, child)
+                end
+            end
+        end
+        for _, child in ipairs(wsTop) do
+            local low = string.lower(child.Name)
+            if not visitedRoots[child] then
+                if low == "ignorelist" or low == "npcs" or low == "npc" or low == "questgivers" or low == "droppedtools" or low == "spawnedfruits" or low == "drops" or low == "loot" or low == "chests" or low == "treasurechests" then
+                    visitedRoots[child] = true
+                    table.insert(interactiveRoots, child)
+                elseif child:IsA("Tool") or (child:IsA("Model") and child:FindFirstChildOfClass("Humanoid") and not isPlayerCharacter(child)) then
+                    table.insert(interactiveRoots, child)
+                end
+            end
+        end
+        if not scanSubtree(interactiveRoots, "Interactives", { skipVisited = false, inspectAllParts = true, pruneQuestModels = true }) then
+            return false
+        end
+
+        -- PHASE 4: Remaining Map Containers (Chests / Landmarks inside Areas; quest scenery & foliage pruned early)
+        local mapRoots = {}
+        for _, child in ipairs(wsTop) do
+            if not visitedRoots[child] and child ~= Workspace.CurrentCamera and child.Name ~= "Terrain" then
+                if not hasKeyword(child.Name, { "ambient", "sound", "audio", "music", "vfx", "fx", "particles", "lighting", "clouds", "weather" }) then
+                    if not (child:IsA("Tool") or (child:IsA("Model") and isPlayerCharacter(child))) then
+                        table.insert(mapRoots, child)
+                    end
+                end
+            end
+        end
+        if not scanSubtree(mapRoots, "MapScan", { skipVisited = true, pruneQuestModels = true, pruneQuestFolders = true, prunePropFolders = true, inspectAllParts = false }) then
+            return false
+        end
+
+        -- PHASE 5: ReplicatedStorage Remotes
         local nextRemotes = self.Remotes
-        if includeRemotes then
+        if includeRemotes and not (includeRemotes == "cached" and #self.Remotes > 0) then
+            local remStart = os.clock()
+            self.LastScanPhase = "Remotes"
             nextRemotes = {}
             local rsDesc = ReplicatedStorage:GetDescendants()
             sliceStart = os.clock()
             for idx, desc in ipairs(rsDesc) do
-                if myToken ~= self._scanToken or Runtime.Destroyed then
+                if isCancelled() then
                     return false
                 end
+                processedObjects += 1
+                self.LiveProcessed = processedObjects
                 if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") or desc:IsA("UnreliableRemoteEvent") then
                     table.insert(nextRemotes, {
                         Name = desc.Name,
@@ -37083,32 +37493,46 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                     })
                 end
                 if canYield and ((idx % batchSize == 0) or (os.clock() - sliceStart) >= timeBudgetSec) then
+                    self.LastScanProgress = ("%d / ~%d"):format(processedObjects, processedObjects + (#rsDesc - idx))
+                    self.LastScanState = ("Scanning [Remotes] (%d/%d)"):format(idx, #rsDesc)
                     task.wait()
                     sliceStart = os.clock()
+                    if isCancelled() then
+                        return false
+                    end
                 end
             end
             table.sort(nextRemotes, function(a, b)
                 return a.Path < b.Path
             end)
+            phaseDurations.Remotes = math.floor((os.clock() - remStart) * 1000 + 0.5)
+        else
+            phaseDurations.Remotes = 0
         end
 
-        -- Read-only PlayerGui hints & quest/progression text elements (never invokes or clicks UI)
+        -- PHASE 6: Read-only PlayerGui hints & quest/progression text elements (never invokes or clicks UI)
+        local guiStart = os.clock()
+        self.LastScanPhase = "PlayerGui"
         local nextUiHints = {}
         local nextQuestUi = {}
         local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if pgui then
             sliceStart = os.clock()
             for _, gui in ipairs(pgui:GetChildren()) do
-                if myToken ~= self._scanToken or Runtime.Destroyed then
+                if isCancelled() then
                     return false
                 end
                 if gui:IsA("ScreenGui") and hasKeyword(gui.Name, { "quest", "level", "exp", "stat", "fruit", "gacha", "shop", "dialog", "npc", "boss", "hud", "main" }) then
                     table.insert(nextUiHints, ("%s (Enabled=%s)"):format(gui:GetFullName(), tostring(gui.Enabled)))
                     if #nextQuestUi < 100 and hasKeyword(gui.Name, { "quest", "dialog", "npc", "fruit", "gacha", "stat", "shop" }) then
-                        for elIdx, el in ipairs(gui:GetDescendants()) do
-                            if myToken ~= self._scanToken or Runtime.Destroyed then
+                        local guiDesc = gui:GetDescendants()
+                        local guiTotal = #guiDesc
+                        for elIdx, el in ipairs(guiDesc) do
+                            if isCancelled() then
                                 return false
                             end
+                            processedObjects += 1
+                            self.LiveProcessed = processedObjects
                             if (el:IsA("TextLabel") or el:IsA("TextButton")) and type(el.Text) == "string" then
                                 local cleanTxt = el.Text:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
                                 if #cleanTxt > 0 and #cleanTxt <= 100 then
@@ -37119,43 +37543,49 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                                 end
                             end
                             if canYield and (elIdx % 250 == 0 or (os.clock() - sliceStart) >= timeBudgetSec) then
+                                self.LastScanProgress = ("%d / ~%d"):format(processedObjects, processedObjects + (guiTotal - elIdx))
+                                self.LastScanState = ("Scanning [PlayerGui] (%d/%d)"):format(elIdx, guiTotal)
                                 task.wait()
                                 sliceStart = os.clock()
+                                if isCancelled() then
+                                    return false
+                                end
                             end
                         end
                     end
                 end
             end
         end
+        phaseDurations.PlayerGui = math.floor((os.clock() - guiStart) * 1000 + 0.5)
 
-        if myToken ~= self._scanToken or Runtime.Destroyed then
+        if isCancelled() then
             return false
         end
 
-        -- Merge instances added/removed by DescendantAdded while ScanWorkspace yielded across batches
+        -- Merge instances added/removed by DescendantAdded while ScanWorkspace yielded across phases
         for _, pending in ipairs(self._pendingAdds) do
-            if pending.Kind == "QuestActor" and pending.Instance and pending.Instance.Parent and not seenNpc[pending.Instance] then
+            if pending.Kind == "QuestActor" and pending.Instance and pending.Instance.Parent and not seenNpc[pending.Instance] and #nextQuestActors < limits.MaxQuestActors then
                 seenNpc[pending.Instance] = true
                 table.insert(nextQuestActors, { Name = pending.Name, Instance = pending.Instance, Position = pending.Position, Kind = "QuestActor" })
-            elseif pending.Kind == "Npc" and pending.Instance and pending.Instance.Parent and not seenNpc[pending.Instance] then
+            elseif pending.Kind == "Npc" and pending.Instance and pending.Instance.Parent and not seenNpc[pending.Instance] and #nextNpcs < limits.MaxNpcs then
                 seenNpc[pending.Instance] = true
                 table.insert(nextNpcs, { Name = pending.Name, Instance = pending.Instance, Position = pending.Position, Kind = "Npc" })
-            elseif pending.Kind == "Boss" and pending.Model and pending.Model.Parent and not seenMob[pending.Model] then
+            elseif pending.Kind == "Boss" and pending.Model and pending.Model.Parent and not seenMob[pending.Model] and #nextBosses < limits.MaxBosses then
                 seenMob[pending.Model] = true
                 table.insert(nextBosses, { Name = pending.Name, Model = pending.Model, Humanoid = pending.Humanoid, Root = pending.Root, Kind = "Boss" })
-            elseif pending.Kind == "Enemy" and pending.Model and pending.Model.Parent and pending.Humanoid and pending.Humanoid.Health > 0 and not seenMob[pending.Model] then
+            elseif pending.Kind == "Enemy" and pending.Model and pending.Model.Parent and pending.Humanoid and pending.Humanoid.Health > 0 and not seenMob[pending.Model] and #nextEnemies < limits.MaxEnemies then
                 seenMob[pending.Model] = true
                 table.insert(nextEnemies, { Name = pending.Name, Model = pending.Model, Humanoid = pending.Humanoid, Root = pending.Root, Kind = "Enemy" })
             elseif pending.Kind == "Fruit" and pending.Instance and pending.Instance.Parent and not seenFruit[pending.Instance] then
                 seenFruit[pending.Instance] = true
                 table.insert(nextFruits, { Name = pending.Name, Instance = pending.Instance, Kind = "Fruit" })
-            elseif pending.Kind == "Chest" and pending.Instance and pending.Instance.Parent and not seenChest[pending.Instance] then
+            elseif pending.Kind == "Chest" and pending.Instance and pending.Instance.Parent and not seenChest[pending.Instance] and #nextChests < limits.MaxChests then
                 seenChest[pending.Instance] = true
                 table.insert(nextChests, { Name = pending.Name, Instance = pending.Instance, BasePart = pending.BasePart, Kind = "Chest" })
-            elseif pending.Kind == "QuestCrate" and pending.Instance and pending.Instance.Parent and not seenQuestCrate[pending.Instance] then
+            elseif pending.Kind == "QuestCrate" and pending.Instance and pending.Instance.Parent and not seenQuestCrate[pending.Instance] and #nextQuestCrates < limits.MaxQuestCrates then
                 seenQuestCrate[pending.Instance] = true
                 table.insert(nextQuestCrates, { Name = pending.Name, Instance = pending.Instance, Kind = "QuestCrate" })
-            elseif pending.Kind == "Drop" and pending.Instance and pending.Instance.Parent and not seenDrop[pending.Instance] and #nextDrops < (self.MaxTrackedDrops or 180) then
+            elseif pending.Kind == "Drop" and pending.Instance and pending.Instance.Parent and not seenDrop[pending.Instance] and #nextDrops < limits.MaxDrops then
                 seenDrop[pending.Instance] = true
                 table.insert(nextDrops, { Name = pending.Name, Instance = pending.Instance, BasePart = pending.BasePart, Kind = "Drop" })
             end
@@ -37174,12 +37604,35 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         table.clear(self._pendingAdds)
         table.clear(self._pendingRemoves)
 
-        -- Attach lifecycle listeners only once scan commits cleanly
-        for _, b in ipairs(nextBosses) do
-            self:_attachHumanoidLifecycle(b.Model, b.Humanoid, true)
+        -- Filter any enemies/bosses that died mid-scan, and attach lifecycle listeners before commit
+        local activeHumanoidModels = {}
+        for i = #nextBosses, 1, -1 do
+            local b = nextBosses[i]
+            if b.Model and b.Model.Parent and b.Humanoid and b.Humanoid.Parent and b.Humanoid.Health > 0 then
+                activeHumanoidModels[b.Model] = true
+                self:_attachHumanoidLifecycle(b.Model, b.Humanoid, true)
+            else
+                table.remove(nextBosses, i)
+            end
         end
-        for _, e in ipairs(nextEnemies) do
-            self:_attachHumanoidLifecycle(e.Model, e.Humanoid, false)
+        for i = #nextEnemies, 1, -1 do
+            local e = nextEnemies[i]
+            if e.Model and e.Model.Parent and e.Humanoid and e.Humanoid.Parent and e.Humanoid.Health > 0 then
+                activeHumanoidModels[e.Model] = true
+                self:_attachHumanoidLifecycle(e.Model, e.Humanoid, false)
+            else
+                table.remove(nextEnemies, i)
+            end
+        end
+        for mdl in pairs(self._seenHumanoids) do
+            if not activeHumanoidModels[mdl] then
+                local pfn = self._humanoidPruners[mdl]
+                self._humanoidPruners[mdl] = nil
+                self._seenHumanoids[mdl] = nil
+                if pfn then
+                    pcall(pfn, false)
+                end
+            end
         end
 
         -- Atomic swap so concurrent readers never observe empty intermediate state
@@ -37200,7 +37653,18 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.Clicks = nextClicks
         self.Interactives = nextInteractives
         self.QuestUiElements = nextQuestUi
+        self.UnknownObjectsCount = unknownObjects
+        self.PhaseDurationsMs = phaseDurations
         self.LastScanObjectsProcessed = processedObjects
+
+        local slowName, slowMs = "None", -1
+        for pName, pMs in pairs(phaseDurations) do
+            if pMs > slowMs then
+                slowMs = pMs
+                slowName = pName
+            end
+        end
+        self.SlowestScanPhase = slowMs >= 0 and ("%s (%d ms)"):format(slowName, slowMs) or "None"
 
         self._seenFruits = setmetatable({}, { __mode = "k" })
         for _, f in ipairs(nextFruits) do self._seenFruits[f.Instance] = true end
@@ -37218,7 +37682,7 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
 
         self:BindStatWatchers()
         self:RefreshStats()
-        self:RefreshQuestStatus()
+        self:RefreshQuestStatus(true)
         self:UpdateCurrentIsland()
         ProgressionDB:EvaluateRuntime(self)
         VerifyRegistry:Set("FruitTracking", "PARTIALLY VERIFIED", ("%d interactive fruit(s), %d decor filtered"):format(#nextFruits, decorFruits))
@@ -37230,26 +37694,34 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.LastScanSummary = ("%dE %dB %dN %dQ %dF %dC %dCr %dD %dR"):format(
             #nextEnemies, #nextBosses, #nextNpcs, #nextQuestActors, #nextFruits, #nextChests, #nextQuestCrates, #nextDrops, #nextRemotes
         )
+        self.LastScanPhase = "Complete"
+        self.LastScanProgress = ("%d / %d"):format(processedObjects, processedObjects)
         self.LastScanState = "Complete"
-        Runtime:Debug("Discovery", ("Scan finished in %d ms (%d objs): %s"):format(self.LastScanDurationMs, processedObjects, self.LastScanSummary))
+        Runtime:Debug("Discovery", ("Scan finished in %d ms (%d objs, slow=%s): %s"):format(self.LastScanDurationMs, processedObjects, self.SlowestScanPhase, self.LastScanSummary))
         if self.LastScanDurationMs >= 1500 then
-            Runtime:RecordPerfWarning("DiscoveryScan", ("Slow world scan (%d ms)"):format(self.LastScanDurationMs))
+            Runtime:RecordPerfWarning("DiscoveryScan", ("Slow world scan (%d ms, slowest=%s)"):format(self.LastScanDurationMs, self.SlowestScanPhase))
         end
         return true
     end)
 
+    self.ActiveScanWorkers = math.max((self.ActiveScanWorkers or 1) - 1, 0)
     if myToken == self._scanToken then
         self.IsScanning = false
         table.clear(self._pendingAdds)
         table.clear(self._pendingRemoves)
     end
     if not okScan then
-        self.LastScanDurationMs = math.floor((os.clock() - scanStart) * 1000 + 0.5)
-        self.LastScanState = "Error"
+        if myToken == self._scanToken then
+            self.LastScanDurationMs = math.floor((os.clock() - scanStart) * 1000 + 0.5)
+            self.LastScanState = "Error"
+            self.LastScanPhase = "Error"
+        end
         Runtime:Warn("Discovery", "ScanWorkspace error: " .. tostring(scanResult))
         return false, tostring(scanResult)
     end
-    if scanResult == false and myToken ~= self._scanToken then
+    if scanResult == false and Runtime.Destroyed and not self.IsScanning then
+        self.LastScanCancelled = true
+        self.LastScanPhase = "Cancelled"
         self.LastScanState = "Cancelled"
     end
     return scanResult == true
@@ -37290,36 +37762,53 @@ function Discovery:EnsureWatched(onFruitAdded)
 
         if inst:IsA("Humanoid") then
             local model = inst.Parent
-            local ctx = getWorkspaceContext(model)
-            local kind, root = self:_classifyHumanoid(model, inst, ctx)
-            if kind == "QuestActor" and not self._seenNpcs[model] and #self.QuestActors < limits.MaxQuestActors then
-                self._seenNpcs[model] = true
-                local entry = { Name = model.Name, Instance = model, Position = root.Position, Kind = "QuestActor" }
-                table.insert(self.QuestActors, entry)
-                pushPendingAdd(entry, limits)
-                self:_emitUpdated()
-            elseif kind == "Npc" and not self._seenNpcs[model] and #self.Npcs < limits.MaxNpcs then
-                self._seenNpcs[model] = true
-                local entry = { Name = model.Name, Instance = model, Position = root.Position, Kind = "Npc" }
-                table.insert(self.Npcs, entry)
-                pushPendingAdd(entry, limits)
-                self:_emitUpdated()
-            elseif kind == "Boss" and not self._seenHumanoids[model] and #self.Bosses < limits.MaxBosses then
-                local entry = { Name = model.Name, Model = model, Humanoid = inst, Root = root, Kind = "Boss" }
-                table.insert(self.Bosses, entry)
-                self:_attachHumanoidLifecycle(model, inst, true)
-                pushPendingAdd(entry, limits)
-                self:_emitBossEvent("Spawned", model.Name, model)
-                self:_emitUpdated()
-            elseif kind == "Enemy" and inst.Health > 0 and not self._seenHumanoids[model] and #self.Enemies < limits.MaxEnemies then
-                local entry = { Name = model.Name, Model = model, Humanoid = inst, Root = root, Kind = "Enemy" }
-                table.insert(self.Enemies, entry)
-                self:_attachHumanoidLifecycle(model, inst, false)
-                pushPendingAdd(entry, limits)
-                self:_emitUpdated()
-            elseif kind == "Unknown" and not self._seenUnknown[model] and #self.UnknownHumanoids < limits.MaxUnknown then
-                self._seenUnknown[model] = true
-                table.insert(self.UnknownHumanoids, { Name = model.Name, Instance = model, MaxHealth = math.floor(tonumber(inst.MaxHealth) or 0) })
+            local function classifyAndTrackHumanoid(targetModel, targetHum)
+                if Runtime.Destroyed or not targetModel or not targetModel.Parent or not targetHum or not targetHum.Parent then
+                    return
+                end
+                local ctx = getWorkspaceContext(targetModel)
+                local kind, root = self:_classifyHumanoid(targetModel, targetHum, ctx)
+                if not kind or not root then
+                    return
+                end
+                local curLimits = self:GetLimits()
+                if kind == "QuestActor" and not self._seenNpcs[targetModel] and #self.QuestActors < curLimits.MaxQuestActors then
+                    self._seenNpcs[targetModel] = true
+                    local entry = { Name = targetModel.Name, Instance = targetModel, Position = root.Position, Kind = "QuestActor" }
+                    table.insert(self.QuestActors, entry)
+                    pushPendingAdd(entry, curLimits)
+                    self:_emitUpdated()
+                elseif kind == "Npc" and not self._seenNpcs[targetModel] and #self.Npcs < curLimits.MaxNpcs then
+                    self._seenNpcs[targetModel] = true
+                    local entry = { Name = targetModel.Name, Instance = targetModel, Position = root.Position, Kind = "Npc" }
+                    table.insert(self.Npcs, entry)
+                    pushPendingAdd(entry, curLimits)
+                    self:_emitUpdated()
+                elseif kind == "Boss" and not self._seenHumanoids[targetModel] and #self.Bosses < curLimits.MaxBosses then
+                    local entry = { Name = targetModel.Name, Model = targetModel, Humanoid = targetHum, Root = root, Kind = "Boss" }
+                    table.insert(self.Bosses, entry)
+                    self:_attachHumanoidLifecycle(targetModel, targetHum, true)
+                    pushPendingAdd(entry, curLimits)
+                    self:_emitBossEvent("Spawned", targetModel.Name, targetModel)
+                    self:_emitUpdated()
+                elseif kind == "Enemy" and targetHum.Health > 0 and not self._seenHumanoids[targetModel] and #self.Enemies < curLimits.MaxEnemies then
+                    local entry = { Name = targetModel.Name, Model = targetModel, Humanoid = targetHum, Root = root, Kind = "Enemy" }
+                    table.insert(self.Enemies, entry)
+                    self:_attachHumanoidLifecycle(targetModel, targetHum, false)
+                    pushPendingAdd(entry, curLimits)
+                    self:_emitUpdated()
+                elseif kind == "Unknown" and not self._seenUnknown[targetModel] and #self.UnknownHumanoids < curLimits.MaxUnknown then
+                    self._seenUnknown[targetModel] = true
+                    table.insert(self.UnknownHumanoids, { Name = targetModel.Name, Instance = targetModel, MaxHealth = math.floor(tonumber(targetHum.MaxHealth) or 0) })
+                end
+            end
+
+            if model and not model:FindFirstChild("HumanoidRootPart") then
+                task.delay(0.08, function()
+                    classifyAndTrackHumanoid(model, inst)
+                end)
+            else
+                classifyAndTrackHumanoid(model, inst)
             end
             return
         end
@@ -37371,7 +37860,7 @@ function Discovery:EnsureWatched(onFruitAdded)
                 self:_emitUpdated()
             end
             return
-        elseif chestTarget and chestKind == "QuestCrate" and not self._seenQuestCrates[chestTarget] then
+        elseif chestTarget and chestKind == "QuestCrate" and not self._seenQuestCrates[chestTarget] and #self.QuestCrates < limits.MaxQuestCrates then
             self._seenQuestCrates[chestTarget] = true
             local entry = { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" }
             table.insert(self.QuestCrates, entry)
@@ -37433,6 +37922,22 @@ function Discovery:EnsureWatched(onFruitAdded)
         elseif self._seenUnknown[inst] then
             self._seenUnknown[inst] = nil
             self:PruneList(self.UnknownHumanoids, function(x) return x.Instance == inst and nil or x.Instance end)
+        elseif self._seenHumanoids[inst] then
+            local pfn = self._humanoidPruners[inst]
+            self._seenHumanoids[inst] = nil
+            self._humanoidPruners[inst] = nil
+            if pfn then
+                pcall(pfn, false)
+            else
+                self:PruneList(self.Enemies, function(x) return x.Model == inst and nil or x.Model end)
+                self:PruneList(self.Bosses, function(x) return x.Model == inst and nil or x.Model end)
+                self:_emitUpdated()
+            end
+        elseif inst:IsA("Humanoid") and inst.Parent and self._seenHumanoids[inst.Parent] then
+            local pfn = self._humanoidPruners[inst.Parent]
+            if pfn then
+                pcall(pfn, false)
+            end
         end
     end)
     Runtime:TrackConnection("DiscoveryWatchers", remConn)
@@ -37453,11 +37958,25 @@ function Discovery:GetUniqueNames(entries)
 end
 
 function Discovery:BuildReport()
+    local phaseParts = {}
+    for _, pName in ipairs({ "Islands", "Combat", "Interactives", "MapScan", "Remotes", "PlayerGui" }) do
+        if self.PhaseDurationsMs and self.PhaseDurationsMs[pName] ~= nil then
+            table.insert(phaseParts, ("%s=%dms"):format(pName, self.PhaseDurationsMs[pName]))
+        end
+    end
+    local phaseSummary = #phaseParts > 0 and table.concat(phaseParts, ", ") or "Not Scanned"
+
     local lines = {
         "=== RAZEN HUB - VOX SEAS RUNTIME DISCOVERY REPORT (v2.0) ===",
         ("Executor: %s | Mobile UI: %s | Caps: %s"):format(Compat.GetExecutorName(), tostring(Compat.IsMobile()), Compat.GetCapsSummary()),
         ("PlaceId: %s | JobId: %s"):format(tostring(game.PlaceId), tostring(game.JobId)),
-        ("PlayerLevel: %s (%s) | Island: %s"):format(tostring(State.PlayerLevel or "Unverified"), tostring(State.PlayerLevelSource), tostring(State.CurrentIsland)),
+        ("PlayerLevel: %s (%s) | Island: %s [Src=%s | Conf=%s]"):format(
+            tostring(State.PlayerLevel or "Unverified"),
+            tostring(State.PlayerLevelSource),
+            tostring(State.CurrentIsland),
+            tostring(State.CurrentIslandSource or "None"),
+            tostring(State.CurrentIslandConfidence or "None")
+        ),
         ("IslandSignals -> Attr: %s | Prox: %s | Conflict: %s"):format(
             tostring(State.AttributeLocation or "None"),
             tostring(State.ProximityIsland or "None"),
@@ -37466,12 +37985,21 @@ function Discovery:BuildReport()
         ("Profile -> Race: %s | Fruit: %s | Beli: %s | Frags: %s | StatPts: %s"):format(
             tostring(State.PlayerRace), tostring(State.PlayerFruit), tostring(State.PlayerBeli), tostring(State.PlayerFragments), tostring(State.PlayerStatPoints)
         ),
-        ("ScanMetrics -> Processed: %d | Duration: %d ms | State: %s"):format(
-            self.LastScanObjectsProcessed or 0, self.LastScanDurationMs or 0, tostring(self.LastScanState or "Idle")
+        ("ScanMetrics -> Processed: %d (Live=%d) | Progress: %s | Phase: %s | Duration: %d ms | Slowest: %s | Cancelled: %s | Workers: %d | State: %s"):format(
+            self.LastScanObjectsProcessed or 0,
+            self.LiveProcessed or 0,
+            tostring(self.LastScanProgress or "0/0"),
+            tostring(self.LastScanPhase or "Idle"),
+            self.LastScanDurationMs or 0,
+            tostring(self.SlowestScanPhase or "None"),
+            tostring(self.LastScanCancelled == true),
+            self.ActiveScanWorkers or 0,
+            tostring(self.LastScanState or "Idle")
         ),
-        ("Counts -> Enemies: %d | Bosses: %d | NPCs: %d | QuestActors: %d | UnknownHumanoids: %d | Fruits(Dropped): %d (DecorIgnored: %d) | Chests: %d | QuestCrates: %d | Drops: %d | Islands: %d | Remotes: %d | Stats: %d"):format(
+        ("ScanPhases -> %s"):format(phaseSummary),
+        ("Counts -> Enemies: %d | Bosses: %d | NPCs: %d | QuestActors: %d | UnknownHumanoids: %d | Fruits(Dropped): %d (DecorIgnored: %d) | Chests: %d | QuestCrates: %d (SkippedProps: %d) | Drops: %d | Islands: %d | Remotes: %d | Stats: %d"):format(
             #self.Enemies, #self.Bosses, #self.Npcs, #self.QuestActors, #self.UnknownHumanoids,
-            #self.Fruits, self.DecorFruits or 0, #self.Chests, #self.QuestCrates, #self.Drops,
+            #self.Fruits, self.DecorFruits or 0, #self.Chests, #self.QuestCrates, self.UnknownObjectsCount or 0, #self.Drops,
             #self.Islands, #self.Remotes, #self.Stats
         ),
         "",
@@ -38429,8 +38957,16 @@ function AutoLevelEngine:_step(myToken)
 
     if st == AUTO_LEVEL_STATES.INITIALIZING then
         self.RetryCount = 0
-        if Discovery.LastScanAt == 0 and not Discovery.IsScanning then
-            Discovery:ScanWorkspace(false)
+        if Discovery.LastScanAt == 0 and not Discovery.LastScanCancelled then
+            if not Discovery.IsScanning and not self._initScanTriggered then
+                self._initScanTriggered = true
+                Runtime:Spawn("AutoLevelInitScan", function()
+                    Discovery:ScanWorkspace(false, false)
+                end)
+            end
+            if Discovery.IsScanning then
+                return 0.25
+            end
         end
         self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Checking player level")
 
@@ -38639,6 +39175,7 @@ function AutoLevelEngine:Start()
     self._deadPaused = false
     self._pendingLevelUp = nil
     self._recoveryUntil = nil
+    self._initScanTriggered = false
     self:Transition(AUTO_LEVEL_STATES.INITIALIZING, "Starting Auto Level Foundation")
 
     Runtime:ClearBucket("AutoLevel")
@@ -39699,6 +40236,9 @@ local function registerAllFeatures(uiRefs)
     Runtime._onStopDiscovery = function()
         Discovery:CancelScan()
     end
+    Runtime._getScannerWorkerCount = function()
+        return Discovery.ActiveScanWorkers or 0
+    end
     Runtime._onClearTempCaches = function()
         table.clear(chestCooldowns)
         table.clear(fruitCooldowns)
@@ -40328,24 +40868,28 @@ local function buildUI()
         if uiRefs.SetStatus then
             uiRefs.SetStatus("Discovery", "Scanning...", "Warning")
         end
-        local okScan, scanCompleted = pcall(Discovery.ScanWorkspace, Discovery, includeRemotes, forceRestart)
+        local okScan, scanCompleted, scanMsg = pcall(Discovery.ScanWorkspace, Discovery, includeRemotes, forceRestart)
         if not okScan then
             local scanErr = tostring(scanCompleted)
             Runtime:Warn("Discovery", "Workspace scan failed: " .. scanErr)
-            if uiRefs.SetStatus then
-                uiRefs.SetStatus("Discovery", "Scan Failed", "Error")
-            end
-            if notifyUser then
-                Runtime:Notify("Discovery", "Discovery Failed", "Workspace scan failed: " .. scanErr, "Error", 4)
+            if not Discovery.IsScanning and (Discovery.ActiveScanWorkers or 0) == 0 then
+                if uiRefs.SetStatus then
+                    uiRefs.SetStatus("Discovery", "Scan Failed", "Error")
+                end
+                if notifyUser then
+                    Runtime:Notify("Discovery", "Discovery Failed", "Workspace scan failed: " .. scanErr, "Error", 4)
+                end
             end
             return false
         end
         if not scanCompleted then
-            if uiRefs.SetStatus then
-                uiRefs.SetStatus("Discovery", State.DiscoveryStatusText or Discovery.LastScanState or "Idle", "Warning")
-            end
-            if notifyUser then
-                Runtime:Notify("Discovery", "Discovery Skipped", "A workspace scan was interrupted or already in progress.", "Warning", 3)
+            if not Discovery.IsScanning and (Discovery.ActiveScanWorkers or 0) == 0 then
+                if uiRefs.SetStatus then
+                    uiRefs.SetStatus("Discovery", Discovery.LastScanState or State.DiscoveryStatusText or "Idle", "Warning")
+                end
+                if notifyUser and tostring(scanMsg) ~= "Scan superseded" then
+                    Runtime:Notify("Discovery", "Discovery Skipped", tostring(scanMsg or "A workspace scan was cancelled or skipped."), "Warning", 3)
+                end
             end
             return false
         end
@@ -42757,6 +43301,12 @@ local function buildUI()
         { Name = "TrackedObjs", Value = "0", Style = "Stat" },
         { Name = "CacheCounts", Value = "0", Style = "Stat" },
         { Name = "Processed", Value = "0", Style = "Stat" },
+        { Name = "ScanPhase", Value = "Idle", Style = "Stat" },
+        { Name = "ScanProgress", Value = "0 / 0", Style = "Stat" },
+        { Name = "PhaseTimes", Value = "Not Scanned", Style = "Stat" },
+        { Name = "SlowestPhase", Value = "None", Style = "Stat" },
+        { Name = "ScanWorkers", Value = "0", Style = "Badge", Tone = "Success" },
+        { Name = "ScanCancel", Value = "None", Style = "Badge", Tone = "Success" },
         { Name = "EspVisuals", Value = "0", Style = "Stat" },
         { Name = "ScanState", Value = "Idle", Style = "Stat" },
         { Name = "LastScan", Value = "Not Scanned", Style = "Stat" },
@@ -43089,8 +43639,25 @@ local function buildUI()
             setDebugStatus("SlowTasks", ("%d Slow / %d Ovr"):format(snap.SlowTotal, snap.OverBudgetFrames), snap.SlowTotal > 0 and "Warning" or "Success")
             setDebugStatus("Connections", tostring(connCount))
             setDebugStatus("TrackedObjs", tostring(Discovery:GetTotalTrackedCount()))
-            setDebugStatus("CacheCounts", ("E%d B%d N%d Q%d F%d C%d D%d"):format(#Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #Discovery.QuestActors, #Discovery.Fruits, #Discovery.Chests, #Discovery.Drops))
-            setDebugStatus("Processed", tostring(Discovery.LastScanObjectsProcessed or 0))
+            setDebugStatus("CacheCounts", ("E%d B%d N%d Q%d U%d F%d C%d Cr%d D%d"):format(
+                #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #Discovery.QuestActors,
+                #Discovery.UnknownHumanoids, #Discovery.Fruits, #Discovery.Chests, #Discovery.QuestCrates, #Discovery.Drops
+            ))
+            local procDisp = Discovery.IsScanning and (Discovery.LiveProcessed or 0) or (Discovery.LastScanObjectsProcessed or 0)
+            setDebugStatus("Processed", tostring(procDisp))
+            setDebugStatus("ScanPhase", tostring(Discovery.LastScanPhase or "Idle"))
+            setDebugStatus("ScanProgress", tostring(Discovery.LastScanProgress or "0 / 0"))
+            local pd = Discovery.PhaseDurationsMs or {}
+            local phaseStr = next(pd) ~= nil and string.format(
+                "I:%d C:%d In:%d M:%d R:%d G:%d ms",
+                pd.Islands or 0, pd.Combat or 0, pd.Interactives or 0, pd.MapScan or 0, pd.Remotes or 0, pd.PlayerGui or 0
+            ) or "Not Scanned"
+            setDebugStatus("PhaseTimes", phaseStr)
+            setDebugStatus("SlowestPhase", tostring(Discovery.SlowestScanPhase or "None"))
+            local swCount = Discovery.ActiveScanWorkers or 0
+            setDebugStatus("ScanWorkers", tostring(swCount), swCount > 1 and "Warning" or "Success")
+            local cancelText = Discovery.LastScanCancelled and "Cancelled" or (Discovery.LastScanWasRestarted and "Restarted" or "None")
+            setDebugStatus("ScanCancel", cancelText, Discovery.LastScanCancelled and "Warning" or "Success")
             setDebugStatus("EspVisuals", tostring(EspEngine:GetActiveCount()))
             setDebugStatus("ScanState", Discovery.LastScanState or "Idle", Discovery.IsScanning and "Warning" or "Info")
             setDebugStatus("LastScan", Discovery.LastScanAt > 0 and ("%d ms (%s)"):format(Discovery.LastScanDurationMs or 0, Discovery.LastScanSummary or "") or "Not Scanned")
