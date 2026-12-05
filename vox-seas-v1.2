@@ -34095,6 +34095,19 @@ local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 -- ============================================================================
 -- 4. Runtime, Verification Registry & Feature Lifecycle Manager
 -- ============================================================================
+-- Pre-declared module locals so early Runtime/Coordinator closures never capture _G globals
+local State, ProgressionDB, VoxSeasDB, CharacterUtil, Movement, Discovery, EspEngine, NetworkUtil, FeatureCoordinator, TargetSelector, AutoLevelEngine, CombatEngine, BossManager
+
+local FEATURE_STATES = {
+    DISABLED           = "Disabled",
+    INITIALIZING       = "Initializing",
+    WAITING_DEPENDENCY = "WaitingDependency",
+    IDLE               = "Idle",
+    ACTIVE             = "Active",
+    ERROR_RECOVERY     = "ErrorRecovery",
+    FAILED             = "Failed",
+}
+
 local VerifyRegistry = {
     Entries = {
         PlayerLevel = { System = "Player Level", Status = "UNVERIFIED", Detail = "Awaiting Runtime Discovery" },
@@ -34315,7 +34328,179 @@ local Runtime = {
     _diedListeners = {},
     _warnTimes = {},
     _perfWarnTimes = {},
+    _inSchedulerPump = false,
+    _deferredUiQueue = {},
+    _lastAutoScanAt = 0,
+    _autoScanAttempts = 0,
 }
+
+function Runtime:DeferUi(fn)
+    if self.Destroyed or type(fn) ~= "function" then
+        return
+    end
+    if self._inSchedulerPump then
+        if #self._deferredUiQueue < 48 then
+            table.insert(self._deferredUiQueue, fn)
+        end
+        return
+    end
+    pcall(fn)
+end
+
+function Runtime:FlushDeferredUi()
+    if #self._deferredUiQueue == 0 or self.Destroyed then
+        return
+    end
+    local q = self._deferredUiQueue
+    for i = 1, #q do
+        local fn = q[i]
+        q[i] = nil
+        task.defer(function()
+            if not self.Destroyed then
+                pcall(fn)
+            end
+        end)
+    end
+end
+
+function Runtime:GetSystemReadiness()
+    local okLoaded, isLoaded = pcall(function()
+        return game:IsLoaded()
+    end)
+    local char = CharacterUtil and CharacterUtil.GetCharacter and CharacterUtil.GetCharacter() or LocalPlayer.Character
+    local root = char and (CharacterUtil and CharacterUtil.GetRoot(char) or char:FindFirstChild("HumanoidRootPart")) or nil
+    local hum = char and (CharacterUtil and CharacterUtil.GetHumanoid(char) or char:FindFirstChildOfClass("Humanoid")) or nil
+    local charReady = char ~= nil and root ~= nil and hum ~= nil and hum.Health > 0
+    local discDone = Discovery ~= nil and (Discovery.LastScanAt or 0) > 0
+    local discScanning = Discovery ~= nil and Discovery.IsScanning == true
+    local levelReady = State ~= nil and type(State.PlayerLevel) == "number"
+    local worldReady = Discovery ~= nil and ((#(Discovery.Islands or {}) > 0) or (#(Discovery.Enemies or {}) > 0) or (#(Discovery.Npcs or {}) > 0))
+    return {
+        GameLoaded = okLoaded and isLoaded == true or false,
+        CharacterReady = charReady,
+        DiscoveryInitialized = discDone,
+        DiscoveryScanning = discScanning,
+        WorldPopulated = worldReady,
+        PlayerLevelVerified = levelReady,
+    }
+end
+
+function Runtime:SetFeatureState(id, stateName, reason, depState, verifyReason)
+    local feat = self.Features[id]
+    if not feat then
+        return
+    end
+    feat.State = stateName or feat.State
+    if reason ~= nil then
+        feat.StateReason = tostring(reason)
+    end
+    if depState ~= nil then
+        feat.DependencyState = tostring(depState)
+    end
+    if verifyReason ~= nil then
+        feat.VerificationReason = tostring(verifyReason)
+    end
+    if feat.State == FEATURE_STATES.ACTIVE then
+        feat.Initialized = true
+    end
+end
+
+function Runtime:RecordFeatureSuccess(id, activeReason, verifyReason)
+    local feat = self.Features[id]
+    if not feat then
+        return
+    end
+    local now = os.clock()
+    feat.LastRunAt = now
+    feat.LastSuccessAt = now
+    feat.ConsecutiveErrors = 0
+    feat.RecoveryAttempts = 0
+    feat.NextRetryAt = 0
+    feat.Initialized = true
+    feat.DependencyState = "Ready"
+    feat.State = FEATURE_STATES.ACTIVE
+    if activeReason ~= nil then
+        feat.StateReason = tostring(activeReason)
+    elseif feat.StateReason == "Disabled" or feat.StateReason == "Starting..." then
+        feat.StateReason = "Operational"
+    end
+    feat.VerificationReason = verifyReason or feat.VerificationReason or "Operational"
+end
+
+function Runtime:RecordFeatureError(id, errMsg, recoverable)
+    local feat = self.Features[id]
+    if not feat then
+        return true, 0
+    end
+    local msg = tostring(errMsg or "Unknown feature error")
+    feat.Errors = (feat.Errors or 0) + 1
+    feat.ConsecutiveErrors = (feat.ConsecutiveErrors or 0) + 1
+    feat.LastError = msg
+    feat.LastRunAt = os.clock()
+
+    local maxRec = feat.MaxRecoveryAttempts or 5
+    if recoverable ~= false and feat.Enabled and (feat.RecoveryAttempts or 0) < maxRec then
+        feat.RecoveryAttempts = (feat.RecoveryAttempts or 0) + 1
+        local waitSec = math.min(0.6 * math.pow(2, feat.RecoveryAttempts - 1), 8.0)
+        feat.NextRetryAt = os.clock() + waitSec
+        feat.State = FEATURE_STATES.ERROR_RECOVERY
+        feat.StateReason = ("Retry %d/%d (%.1fs): %s"):format(feat.RecoveryAttempts, maxRec, waitSec, msg)
+        feat.VerificationReason = msg
+        return false, waitSec
+    end
+
+    feat.State = FEATURE_STATES.FAILED
+    feat.StateReason = ("Failed (%d/%d): %s"):format(feat.RecoveryAttempts or 0, maxRec, msg)
+    feat.VerificationReason = msg
+    feat.Scheduled = false
+    self:Warn(id, feat.StateReason)
+    return true, 0
+end
+
+function Runtime:GetFeatureDiagnostics()
+    local rows = {}
+    local summary = {
+        Total = 0,
+        Enabled = 0,
+        Active = 0,
+        Waiting = 0,
+        Idle = 0,
+        Recovery = 0,
+        Failed = 0,
+    }
+    local now = os.clock()
+    for id, feat in pairs(self.Features) do
+        summary.Total += 1
+        if feat.Enabled then
+            summary.Enabled += 1
+        end
+        local st = feat.State or (feat.Enabled and FEATURE_STATES.INITIALIZING or FEATURE_STATES.DISABLED)
+        if st == FEATURE_STATES.ACTIVE then
+            summary.Active += 1
+        elseif st == FEATURE_STATES.WAITING_DEPENDENCY or st == FEATURE_STATES.INITIALIZING then
+            summary.Waiting += 1
+        elseif st == FEATURE_STATES.IDLE then
+            summary.Idle += 1
+        elseif st == FEATURE_STATES.ERROR_RECOVERY then
+            summary.Recovery += 1
+        elseif st == FEATURE_STATES.FAILED then
+            summary.Failed += 1
+        end
+        local lastAge = (feat.LastSuccessAt and feat.LastSuccessAt > 0) and string.format("%.1fs", math.max(now - feat.LastSuccessAt, 0)) or "--"
+        table.insert(rows, {
+            Feature = id,
+            State = st,
+            Dep = feat.DependencyState or "Idle",
+            Exec = ("%d (%s)"):format(feat.ExecutionCount or 0, lastAge),
+            Rec = ("%d/%d"):format(feat.RecoveryAttempts or 0, feat.MaxRecoveryAttempts or 5),
+            Reason = feat.StateReason or feat.VerificationReason or "None",
+        })
+    end
+    table.sort(rows, function(a, b)
+        return a.Feature < b.Feature
+    end)
+    return rows, summary
+end
 
 function Runtime:Debug(tag, msg)
     if not self.DebugMode then
@@ -34387,10 +34572,25 @@ function Runtime:GetBenchmarkReportText()
 end
 
 function Runtime:GetDebugReport()
+    local lines = {}
     if #self.DebugLogs == 0 then
-        return "No debug events recorded (enable Debug Mode in Settings)."
+        table.insert(lines, "No debug events recorded (enable Debug Mode in Settings).")
+    else
+        table.insert(lines, table.concat(self.DebugLogs, "\n"))
     end
-    return table.concat(self.DebugLogs, "\n")
+    local rdy = self:GetSystemReadiness()
+    table.insert(lines, "")
+    table.insert(lines, ("--- Readiness ---\nGameLoaded=%s | CharReady=%s | DiscInit=%s | WorldPop=%s | LvVerified=%s"):format(
+        tostring(rdy.GameLoaded), tostring(rdy.CharacterReady), tostring(rdy.DiscoveryInitialized), tostring(rdy.WorldPopulated), tostring(rdy.PlayerLevelVerified)
+    ))
+    local fRows = self:GetFeatureDiagnostics()
+    table.insert(lines, "--- Feature Execution Diagnostics ---")
+    for _, fr in ipairs(fRows) do
+        table.insert(lines, ("  %s: State=%s | Dep=%s | Exec=%s | Rec=%s | %s"):format(
+            fr.Feature, fr.State, fr.Dep, fr.Exec, fr.Rec, tostring(fr.Reason)
+        ))
+    end
+    return table.concat(lines, "\n")
 end
 
 function Runtime:RecordPerfWarning(tag, msg)
@@ -34957,14 +35157,18 @@ function Runtime:_pumpScheduler()
     end
 
     local executed = 0
+    self._inSchedulerPump = true
     for _, id in ipairs(snapshot) do
         if self.Destroyed then
             break
         end
         local taskObj = sched.Tasks[id]
         if taskObj and taskObj.Enabled then
-            if taskObj.FeatureId and (not self:IsEnabled(taskObj.FeatureId) or taskObj.FeatureToken ~= self:GetFeatureToken(taskObj.FeatureId)) then
+            local feat = taskObj.FeatureId and self.Features[taskObj.FeatureId] or nil
+            if taskObj.FeatureId and ((not self:IsEnabled(taskObj.FeatureId)) or taskObj.FeatureToken ~= self:GetFeatureToken(taskObj.FeatureId) or (feat and feat.State == FEATURE_STATES.FAILED)) then
                 self:UnscheduleTask(id, true)
+            elseif feat and (feat.NextRetryAt or 0) > now then
+                taskObj.NextRunAt = feat.NextRetryAt
             elseif (not taskObj.InFlight) and now >= taskObj.NextRunAt then
                 if taskObj.CriticalSuspendable and isCritical then
                     taskObj.Paused = true
@@ -34991,6 +35195,11 @@ function Runtime:_pumpScheduler()
                     executed += 1
                     local myGen = taskObj.Generation
                     taskObj.InFlight = true
+                    if feat then
+                        feat.LastRunAt = now
+                        feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+                        feat.Scheduled = true
+                    end
                     local t0 = os.clock()
                     local ok, waitOverride = pcall(taskObj.Fn, myGen, now)
                     taskObj.InFlight = false
@@ -35016,10 +35225,23 @@ function Runtime:_pumpScheduler()
                             taskObj.Errors += 1
                             taskObj.ConsecutiveErrors += 1
                             taskObj.LastError = tostring(waitOverride)
-                            self:Warn(id, waitOverride)
-                            taskObj.NextRunAt = os.clock() + math.min(0.4 * taskObj.ConsecutiveErrors, 4.0)
+                            if feat then
+                                local exhausted, recDelay = self:RecordFeatureError(taskObj.FeatureId, waitOverride, true)
+                                if exhausted then
+                                    self:UnscheduleTask(id, true)
+                                else
+                                    self:Warn(id, waitOverride)
+                                    taskObj.NextRunAt = os.clock() + recDelay
+                                end
+                            else
+                                self:Warn(id, waitOverride)
+                                taskObj.NextRunAt = os.clock() + math.min(0.4 * taskObj.ConsecutiveErrors, 4.0)
+                            end
                         else
                             taskObj.ConsecutiveErrors = 0
+                            if feat and feat.State == FEATURE_STATES.ERROR_RECOVERY then
+                                feat.ConsecutiveErrors = 0
+                            end
                             local baseWait = (type(waitOverride) == "number" and waitOverride)
                                 or (type(taskObj.GetInterval) == "function" and taskObj.GetInterval())
                                 or taskObj.Interval
@@ -35037,6 +35259,8 @@ function Runtime:_pumpScheduler()
             end
         end
     end
+    self._inSchedulerPump = false
+    self:FlushDeferredUi()
 
     sched.LastFrameMs = (os.clock() - now) * 1000
     sched.TotalCycles += 1
@@ -35097,6 +35321,9 @@ function Runtime:ScheduleTask(id, opts)
         LastError = nil,
     }
     sched.Tasks[id] = taskObj
+    if featId and self.Features[featId] then
+        self.Features[featId].Scheduled = true
+    end
     self:_rebuildSchedulerOrder()
     self:EnsureSchedulerStarted()
     return id, gen
@@ -35106,11 +35333,20 @@ function Runtime:UnscheduleTask(id, runStopHook)
     local sched = self.Scheduler
     local taskObj = sched.Tasks[id]
     if not taskObj then
+        if self.Features[id] then
+            self.Features[id].Scheduled = false
+        end
         return
     end
     taskObj.Generation += 1
     taskObj.Enabled = false
+    taskObj.InFlight = false
     sched.Tasks[id] = nil
+    if taskObj.FeatureId and self.Features[taskObj.FeatureId] then
+        self.Features[taskObj.FeatureId].Scheduled = false
+    elseif self.Features[id] then
+        self.Features[id].Scheduled = false
+    end
     self:_rebuildSchedulerOrder()
     if runStopHook ~= false and type(taskObj.OnStop) == "function" then
         local ok, err = pcall(taskObj.OnStop)
@@ -35336,11 +35572,27 @@ function Runtime:RestoreBackup(key)
     end
 end
 
-function Runtime:RegisterFeature(id, onEnable, onDisable)
+function Runtime:RegisterFeature(id, onEnable, onDisable, meta)
     self.Features[id] = {
+        Registered = true,
         Enabled = false,
+        Initialized = false,
         Token = 0,
+        State = FEATURE_STATES.DISABLED,
+        StateReason = "Disabled",
+        DependencyState = "Idle",
+        DependencyReason = "Not Enabled",
+        Scheduled = false,
+        VerificationReason = "Ready",
+        LastRunAt = 0,
+        LastSuccessAt = 0,
+        ExecutionCount = 0,
+        Errors = 0,
         ConsecutiveErrors = 0,
+        RecoveryAttempts = 0,
+        MaxRecoveryAttempts = (meta and meta.MaxRecoveryAttempts) or 5,
+        NextRetryAt = 0,
+        LastError = "None",
         OnEnable = onEnable,
         OnDisable = onDisable or function() end,
     }
@@ -35365,8 +35617,14 @@ function Runtime:SetFeature(id, enabled)
     end
     feat.Token += 1
     feat.ConsecutiveErrors = 0
+    feat.RecoveryAttempts = 0
+    feat.NextRetryAt = 0
     feat.Enabled = enabled
     if enabled then
+        feat.LastError = "None"
+        feat.State = FEATURE_STATES.INITIALIZING
+        feat.StateReason = "Initializing..."
+        feat.DependencyState = "Checking"
         self:UnscheduleTask(id, false)
         self:ClearBucket(id)
         local ok, err = pcall(feat.OnEnable)
@@ -35375,11 +35633,18 @@ function Runtime:SetFeature(id, enabled)
             feat.Enabled = false
             self:UnscheduleTask(id, false)
             self:ClearBucket(id)
-            self:Warn(id, "Enable failed: " .. tostring(err))
+            self:RecordFeatureError(id, "Enable failed: " .. tostring(err), false)
+        elseif feat.Enabled and feat.State == FEATURE_STATES.INITIALIZING and not feat.Scheduled then
+            -- Immediate event-driven features that don't register a scheduler task mark Active here unless overridden
+            self:RecordFeatureSuccess(id, "Active", "Enabled cleanly")
         end
     else
         self:UnscheduleTask(id, false)
         self:ClearBucket(id)
+        feat.Scheduled = false
+        feat.State = FEATURE_STATES.DISABLED
+        feat.StateReason = "Disabled"
+        feat.DependencyState = "Idle"
         local ok, err = pcall(feat.OnDisable)
         if not ok then
             self:Warn(id, "Disable failed: " .. tostring(err))
@@ -35482,11 +35747,18 @@ function Runtime:EmergencyStop()
     })
     for id, feat in pairs(self.Features) do
         feat.Token += 1
+        feat.Scheduled = false
+        feat.RecoveryAttempts = 0
+        feat.NextRetryAt = 0
         if feat.Enabled then
             feat.Enabled = false
+            feat.State = FEATURE_STATES.DISABLED
+            feat.StateReason = "Stopped (Emergency)"
+            feat.DependencyState = "Idle"
             self:ClearBucket(id)
             pcall(feat.OnDisable)
         else
+            feat.State = FEATURE_STATES.DISABLED
             self:ClearBucket(id)
         end
     end
@@ -35597,7 +35869,7 @@ Compat.GetEnv()[GLOBAL_KEY] = Runtime
 -- ============================================================================
 -- 5. Shared Settings State
 -- ============================================================================
-local State = {
+State = {
     PollInterval = 0.25,
     ScanBatchSize = Compat.IsMobile() and 200 or 400,
     TelemetryInterval = 1.0,
@@ -35631,7 +35903,7 @@ local State = {
     CombatAoEClusterThreshold = 2,
     CombatActiveAction = "Idle",
     BossCategoryFilter = "All",
-    BossPriority = "Selected Boss",
+    BossPriority = "Best Score",
     BossSafeMode = true,
     BossNotifySpawn = true,
     BossEventEnabled = true,
@@ -35693,6 +35965,7 @@ local State = {
     AutoLevelStopOnDeath = false,
     AutoLevelAutoResume = true,
     AutoLevelTimeout = 25,
+    AutoLevelAttackDist = 12,
     AutoLevelRouteReason = "Idle",
     FruitsAutoCollect = false,
     FruitsNotifySpawn = true,
@@ -35721,7 +35994,7 @@ local State = {
 -- ============================================================================
 -- 5B. Vox Seas Progression Database (Update 0.5 -> Update 1.0 Reference, Lv 0-500)
 -- ============================================================================
-local ProgressionDB = {
+ProgressionDB = {
     MaxLevel = 500,
     Islands = {
         {
@@ -35959,7 +36232,7 @@ local ProgressionDB = {
 
 -- Reference Catalog: Update 0.5 -> Update 1.0 Items, Fruits (M1 Enabled), Weapons, Styles, Races & Codes
 -- External source reference only; never triggers unverified remotes or fabricated paths.
-local VoxSeasDB = {
+VoxSeasDB = {
     GameVersion = "Update 1.0 (Nautila & Dawn of Legends)",
     Fruits = {
         { Name = "Storm",      Rarity = "Mythical",  Logia = true,  HasM1 = true, Notes = "Update 1.0 Lightning Elemental Fruit + Fruit M1s" },
@@ -36166,12 +36439,14 @@ end
 
 function ProgressionDB:EvaluateRuntime(discovery, forceEval)
     local curVer = discovery and discovery._dataVersion or -1
-    if not forceEval and self._lastEvalVersion == curVer and curVer > 0 then
+    local activeQTitle = State and State.QuestInfo and State.QuestInfo.Active and State.QuestInfo.Title or nil
+    local activeQTarget = State and State.QuestInfo and State.QuestInfo.TargetMob or nil
+    local questSig = tostring(activeQTitle or "") .. "|" .. tostring(activeQTarget or "")
+    if not forceEval and self._lastEvalVersion == curVer and self._lastEvalQuestSig == questSig and curVer > 0 then
         return
     end
     self._lastEvalVersion = curVer
-    local activeQTitle = State and State.QuestInfo and State.QuestInfo.Active and State.QuestInfo.Title or nil
-    local activeQTarget = State and State.QuestInfo and State.QuestInfo.TargetMob or nil
+    self._lastEvalQuestSig = questSig
 
     for _, stage in ipairs(self.Islands) do
         local matchedIsland = nil
@@ -36329,7 +36604,7 @@ end
 -- ============================================================================
 -- 6. Character & Movement Utilities
 -- ============================================================================
-local CharacterUtil = {}
+CharacterUtil = {}
 
 function CharacterUtil.GetCharacter()
     return LocalPlayer.Character
@@ -36442,7 +36717,7 @@ function CharacterUtil.GetInstanceCFrame(inst)
     return nil
 end
 
-local Movement = {
+Movement = {
     Phase = "Idle",
     _activeTween = nil,
     _token = 0,
@@ -36743,7 +37018,7 @@ end
 -- ============================================================================
 -- 7. Lazy Runtime Discovery Engine (Vox Seas Safe Inspector v2)
 -- ============================================================================
-local Discovery = {
+Discovery = {
     LastScanAt = 0,
     LastScanDurationMs = 0,
     LastScanObjectsProcessed = 0,
@@ -36758,6 +37033,8 @@ local Discovery = {
     UnknownObjectsCount = 0,
     ActiveScanWorkers = 0,
     LastScanSummary = "Not Scanned",
+    VerificationState = "Not Initialized",
+    VerificationReason = "Awaiting initial scan",
     IsScanning = false,
     MaxTrackedEnemies = Compat.IsMobile() and 140 or 250,
     MaxTrackedBosses = 40,
@@ -37042,7 +37319,7 @@ local DROP_PARENT_HINTS = { "drop", "drops", "droppedtools", "loot", "material",
 local ISLAND_KEYWORDS = { "island", "isle", "town", "village", "castle", "fortress", "kingdom", "marine", "pirate", "arena", "harbor", "port", "jungle", "desert", "snow", "mountain", "temple", "bastion", "dunes", "park", "prison", "windhaven", "neruvia", "vulcan", "shipwreck", "fleet", "solmar", "forbidden", "valoria", "rustfall", "skull", "circus", "frost" }
 local ISLAND_CONTAINER_FOLDERS = { map = true, areas = true, islands = true, zones = true, regions = true, locations = true, world = true, sea = true }
 local ISLAND_EXCLUDE_KEYWORDS = { "ambient", "sound", "sounds", "audio", "music", "sfx", "vfx", "effect", "effects", "particle", "particles", "light", "lighting", "sky", "cloud", "weather", "water", "ignore", "camera", "barrier", "border", "decor", "prop", "props", "playability", "enemys", "droppedtools", "campfire", "campfires", "torch", "torches", "lantern", "lanterns", "bench", "benches", "tree", "trees", "rock", "rocks", "stone", "stones", "foliage", "grass", "bush", "bushes", "furniture", "chair", "table", "barrel", "crate", "crates", "ocean", "quest", "quests" }
-local LEVEL_STAT_NAMES = { level = true, lvl = true, playerlevel = true }
+local LEVEL_STAT_NAMES = { level = true, lvl = true, lv = true, playerlevel = true, playerlvl = true, currentlevel = true, curlevel = true, levelvalue = true }
 local IMMORTAL_HP_THRESHOLD = 5000000
 
 local function isQuestSceneryName(name)
@@ -37177,7 +37454,7 @@ local function resolveFruitTarget(inst, ctx)
         end
         local handle = ancestorTool:FindFirstChild("Handle")
         if handle and handle:IsA("BasePart") then
-            if toolCtx.inDroppedTools or hasKeyword(ancestorTool.Name, FRUIT_KEYWORDS) or ancestorTool.Parent == Workspace or ancestorTool.Parent.Name == "Playability" then
+            if toolCtx.inDroppedTools or hasKeyword(ancestorTool.Name, FRUIT_KEYWORDS) or (ancestorTool.Parent and (ancestorTool.Parent == Workspace or ancestorTool.Parent.Name == "Playability")) then
                 if hasKeyword(ancestorTool.Name, FRUIT_KEYWORDS) or toolCtx.inDroppedTools then
                     return ancestorTool, false
                 end
@@ -37689,11 +37966,39 @@ function Discovery:_extractPlayerLevel()
     local foundLevel = nil
     local foundSource = nil
     for _, stat in ipairs(self.Stats) do
-        local lower = string.lower(tostring(stat.Name))
+        local lower = string.lower(tostring(stat.Name)):gsub("[%s_%-]", "")
         if LEVEL_STAT_NAMES[lower] and type(tonumber(stat.Value)) == "number" then
             foundLevel = math.floor(tonumber(stat.Value))
             foundSource = stat.Source .. "." .. stat.Name
             break
+        end
+    end
+    if not foundLevel then
+        local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if pgui then
+            for _, gui in ipairs(pgui:GetChildren()) do
+                if gui:IsA("ScreenGui") and gui.Enabled and hasKeyword(gui.Name, { "hud", "main", "stat", "level", "bar", "ui", "profile", "menu" }) then
+                    local checked = 0
+                    for _, desc in ipairs(gui:GetDescendants()) do
+                        checked += 1
+                        if checked > 160 then
+                            break
+                        end
+                        if desc:IsA("TextLabel") and desc.Visible and type(desc.Text) == "string" and #desc.Text <= 40 then
+                            local parsed = desc.Text:match("[Ll]evel%s*[:%.]?%s*(%d+)") or desc.Text:match("[Ll][Vv][Ll]?%s*[:%.]?%s*(%d+)")
+                            local num = tonumber(parsed)
+                            if num and num >= 0 and num <= 5000 then
+                                foundLevel = math.floor(num)
+                                foundSource = "PlayerGui." .. gui.Name
+                                break
+                            end
+                        end
+                    end
+                    if foundLevel then
+                        break
+                    end
+                end
+            end
         end
     end
     State.PlayerLevel = foundLevel
@@ -37702,7 +38007,7 @@ function Discovery:_extractPlayerLevel()
         VerifyRegistry:Set("PlayerLevel", "PARTIALLY VERIFIED", "Detected " .. foundSource .. " = " .. tostring(foundLevel))
     else
         State.PlayerLevelSource = "Unverified"
-        VerifyRegistry:Set("PlayerLevel", "UNVERIFIED", "No Level stat matched yet")
+        VerifyRegistry:Set("PlayerLevel", "UNVERIFIED", "Waiting: No numeric Level stat, Attribute, or HUD label detected")
     end
     if foundLevel ~= prevLevel then
         for _, fn in ipairs(self._levelListeners) do
@@ -37852,37 +38157,47 @@ function Discovery:RefreshStats()
         if not container then
             return
         end
-        for _, child in ipairs(container:GetChildren()) do
+        local inspected = 0
+        for _, child in ipairs(container:GetDescendants()) do
+            inspected += 1
+            if inspected > 180 then
+                break
+            end
             if child:IsA("ValueBase") then
                 local ok, val = pcall(function()
                     return child.Value
                 end)
                 if ok then
-                    table.insert(self.Stats, { Source = sourceName, Name = child.Name, Value = val })
-                end
-            elseif child:IsA("Folder") or child:IsA("Configuration") then
-                for _, sub in ipairs(child:GetChildren()) do
-                    if sub:IsA("ValueBase") then
-                        local ok, val = pcall(function()
-                            return sub.Value
-                        end)
-                        if ok then
-                            table.insert(self.Stats, { Source = sourceName .. "." .. child.Name, Name = sub.Name, Value = val })
-                        end
-                    end
+                    local relParent = (child.Parent and child.Parent ~= container) and (sourceName .. "." .. child.Parent.Name) or sourceName
+                    table.insert(self.Stats, { Source = relParent, Name = child.Name, Value = val })
                 end
             end
         end
     end
 
     readContainer(LocalPlayer:FindFirstChild("leaderstats"), "leaderstats")
-    for _, folderName in ipairs({ "Data", "Stats", "PlayerData", "Info", "Profile" }) do
+    for _, folderName in ipairs({ "Data", "Stats", "PlayerData", "Info", "Profile", "PlayerStats", "SaveData", "Values", "StatsData", "GameData", "Currency" }) do
         readContainer(LocalPlayer:FindFirstChild(folderName), folderName)
+    end
+    for _, rsFolderName in ipairs({ "PlayerData", "Players", "Data", "Stats" }) do
+        local rf = ReplicatedStorage:FindFirstChild(rsFolderName)
+        if rf then
+            local pEntry = rf:FindFirstChild(LocalPlayer.Name) or rf:FindFirstChild(tostring(LocalPlayer.UserId))
+            if pEntry then
+                readContainer(pEntry, "RS." .. rsFolderName)
+            end
+        end
     end
 
     local attrs = LocalPlayer:GetAttributes()
     for k, v in pairs(attrs) do
         table.insert(self.Stats, { Source = "Attributes", Name = tostring(k), Value = v })
+    end
+    local char = CharacterUtil and CharacterUtil.GetCharacter and CharacterUtil.GetCharacter() or LocalPlayer.Character
+    if char then
+        for k, v in pairs(char:GetAttributes()) do
+            table.insert(self.Stats, { Source = "CharAttributes", Name = tostring(k), Value = v })
+        end
     end
 
     table.sort(self.Stats, function(a, b)
@@ -37919,7 +38234,11 @@ function Discovery:BindStatWatchers()
     self._statWatchersBound = true
 
     local hookedValues = setmetatable({}, { __mode = "k" })
-    local watchedContainers = { leaderstats = true, Data = true, Stats = true, PlayerData = true, Info = true, Profile = true }
+    local watchedContainers = {
+        leaderstats = true, Data = true, Stats = true, PlayerData = true,
+        Info = true, Profile = true, PlayerStats = true, SaveData = true,
+        Values = true, StatsData = true, GameData = true, Currency = true,
+    }
 
     local function hookValueObj(valObj)
         if hookedValues[valObj] or not valObj:IsA("ValueBase") then
@@ -38055,6 +38374,8 @@ function Discovery:_classifyHumanoid(model, hum, ctx)
         return "Boss", root
     elseif isKnownMob and hasCombatViability then
         return "Enemy", root
+    elseif hasCombatViability and not ctx.inNpcFolder and not ctx.inIgnoreList and not ctx.inQuestFolder and not ctx.inMapFolder and (hrp ~= nil or walkSpeed > 0 or hasCombatTool) then
+        return "Enemy", root
     else
         return "Unknown", root
     end
@@ -38109,7 +38430,8 @@ end
 
 function Discovery:ScanWorkspace(includeRemotes, forceRestart)
     local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
-    if not forceRestart and self.LastScanAt > 0 then
+    local hasPopulatedWorld = (#self.Islands > 0 or #self.Enemies > 0 or #self.Bosses > 0 or #self.Npcs > 0)
+    if not forceRestart and self.LastScanAt > 0 and hasPopulatedWorld then
         return false, "Cached scan valid"
     end
     if isCritical and not forceRestart and self.LastScanAt > 0 then
@@ -38154,6 +38476,8 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
     self.LiveProcessed = 0
     self.PhaseDurationsMs = {}
     self.SlowestScanPhase = "None"
+    self.VerificationState = "Scanning"
+    self.VerificationReason = "Scanning Workspace & stats"
     table.clear(self._pendingAdds)
     table.clear(self._pendingRemoves)
     local scanStart = os.clock()
@@ -38801,6 +39125,14 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.LastScanPhase = "Complete"
         self.LastScanProgress = ("%d / %d"):format(processedObjects, processedObjects)
         self.LastScanState = "Complete"
+        local anyWorldFound = (#nextIslands > 0 or #nextEnemies > 0 or #nextBosses > 0 or #nextNpcs > 0 or #nextChests > 0 or #nextFruits > 0)
+        if anyWorldFound then
+            self.VerificationState = "Verified"
+            self.VerificationReason = ("Tracked %dE %dB %dN %dI"):format(#nextEnemies, #nextBosses, #nextNpcs, #nextIslands)
+        else
+            self.VerificationState = "EmptyResult"
+            self.VerificationReason = "Scan finished with 0 tracked world entities (waiting streaming/load)"
+        end
         Runtime:Debug("Discovery", ("Scan finished in %d ms (%d objs, slow=%s): %s"):format(self.LastScanDurationMs, processedObjects, self.SlowestScanPhase, self.LastScanSummary))
         if self.LastScanDurationMs >= 1500 then
             Runtime:RecordPerfWarning("DiscoveryScan", ("Slow world scan (%d ms, slowest=%s)"):format(self.LastScanDurationMs, self.SlowestScanPhase))
@@ -38819,6 +39151,8 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
             self.LastScanDurationMs = math.floor((os.clock() - scanStart) * 1000 + 0.5)
             self.LastScanState = "Error"
             self.LastScanPhase = "Error"
+            self.VerificationState = "Failed"
+            self.VerificationReason = "Scan error: " .. tostring(scanResult)
         end
         Runtime:Warn("Discovery", "ScanWorkspace error: " .. tostring(scanResult))
         return false, tostring(scanResult)
@@ -38827,6 +39161,8 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.LastScanCancelled = true
         self.LastScanPhase = "Cancelled"
         self.LastScanState = "Cancelled"
+        self.VerificationState = "Not Initialized"
+        self.VerificationReason = "Scan cancelled"
     end
     return scanResult == true
 end
@@ -39312,7 +39648,7 @@ end
 -- ============================================================================
 -- 8. Unified ESP Renderer (Drawing API with BillboardGui Fallback)
 -- ============================================================================
-local EspEngine = {
+EspEngine = {
     MaxEntries = Compat.IsMobile() and 50 or 100,
     Categories = {
         Fruits = { Enabled = false, Color = Color3.fromRGB(255, 110, 199), Prefix = "Fruit" },
@@ -39786,7 +40122,7 @@ end
 -- ============================================================================
 -- 8B. Server Hop State Machine & Failure Recovery (Zero Infinite Retries)
 -- ============================================================================
-local NetworkUtil = {
+NetworkUtil = {
     VisitedPath = "VoxSeasHub/visited_servers.json",
     VisitedTtl = 900, -- 15 minutes
     Status = "Idle",
@@ -40115,7 +40451,7 @@ end
 -- ============================================================================
 -- 8C-0. Shared Feature Coordinator & Smart Target Selector (v3.0 Overhaul)
 -- ============================================================================
-local FeatureCoordinator = {
+FeatureCoordinator = {
     ActiveOwner = "None",
     ActivePriority = 0,
     LastClaimAt = 0,
@@ -40186,7 +40522,7 @@ function FeatureCoordinator:Release(featureId)
     end
 end
 
-local TargetSelector = {
+TargetSelector = {
     _locks = {},
 }
 
@@ -40289,7 +40625,7 @@ function TargetSelector:SelectFromPool(featureId, pool, rootPos, opts)
     return bestEntry, bestDist
 end
 
-local AutoLevelEngine = {
+AutoLevelEngine = {
     State = AUTO_LEVEL_STATES.STOPPED,
     Reason = "Disabled",
     VerificationNote = "UNVERIFIED",
@@ -40309,13 +40645,18 @@ function AutoLevelEngine:OnStatusChanged(fn)
 end
 
 function AutoLevelEngine:_emitStatus()
-    for _, fn in ipairs(self._statusListeners) do
-        pcall(fn, self)
+    local listeners = self._statusListeners
+    local function dispatch()
+        for _, fn in ipairs(listeners) do
+            pcall(fn, self)
+        end
     end
+    Runtime:DeferUi(dispatch)
 end
 
 function AutoLevelEngine:Transition(nextState, reason, verifyNote)
-    if nextState == self.State then
+    local isSame = (nextState == self.State)
+    if isSame then
         local changed = false
         if reason ~= nil and reason ~= self.Reason then
             self.Reason = reason
@@ -40328,27 +40669,42 @@ function AutoLevelEngine:Transition(nextState, reason, verifyNote)
         if changed then
             self:_emitStatus()
         end
-        return true
+    else
+        local allowed = ALLOWED_TRANSITIONS[self.State]
+        if not allowed or not allowed[nextState] then
+            Runtime:Debug("AutoLevel", ("Blocked invalid transition %s -> %s"):format(tostring(self.State), tostring(nextState)))
+            if nextState ~= AUTO_LEVEL_STATES.STOPPED and nextState ~= AUTO_LEVEL_STATES.ERROR_RECOVERY then
+                return false
+            end
+        end
+
+        Runtime:Debug("AutoLevel", ("FSM: %s -> %s (%s)"):format(tostring(self.State), tostring(nextState), tostring(reason or "")))
+        self.State = nextState
+        self.StateEnteredAt = os.clock()
+        if reason ~= nil then
+            self.Reason = reason
+        end
+        if verifyNote ~= nil then
+            self.VerificationNote = verifyNote
+        end
+        self:_emitStatus()
     end
 
-    local allowed = ALLOWED_TRANSITIONS[self.State]
-    if not allowed or not allowed[nextState] then
-        Runtime:Debug("AutoLevel", ("Blocked invalid transition %s -> %s"):format(tostring(self.State), tostring(nextState)))
-        if nextState ~= AUTO_LEVEL_STATES.STOPPED and nextState ~= AUTO_LEVEL_STATES.ERROR_RECOVERY then
-            return false
+    if Runtime.Features["AutoLevel"] then
+        if nextState == AUTO_LEVEL_STATES.STOPPED then
+            Runtime:SetFeatureState("AutoLevel", Runtime:IsEnabled("AutoLevel") and FEATURE_STATES.IDLE or FEATURE_STATES.DISABLED, self.Reason, "Idle", self.VerificationNote)
+        elseif nextState == AUTO_LEVEL_STATES.ERROR_RECOVERY then
+            local recWait = string.find(tostring(self.Reason), "Waiting", 1, true) or string.find(tostring(self.Reason), "unverified", 1, true)
+            Runtime:SetFeatureState("AutoLevel", recWait and FEATURE_STATES.WAITING_DEPENDENCY or FEATURE_STATES.ERROR_RECOVERY, self.Reason, recWait and "Pending" or "Error", self.VerificationNote)
+            Runtime.Features["AutoLevel"].RecoveryAttempts = self.RetryCount or 0
+        elseif nextState == AUTO_LEVEL_STATES.INITIALIZING then
+            Runtime:SetFeatureState("AutoLevel", FEATURE_STATES.INITIALIZING, self.Reason, "Checking", self.VerificationNote)
+        elseif nextState == AUTO_LEVEL_STATES.FARMING or nextState == AUTO_LEVEL_STATES.TRAVELING_TO_TARGET or nextState == AUTO_LEVEL_STATES.FINDING_TARGET_MOB or nextState == AUTO_LEVEL_STATES.ACCEPTING_QUEST then
+            Runtime:RecordFeatureSuccess("AutoLevel", self.Reason, self.VerificationNote)
+        else
+            Runtime:SetFeatureState("AutoLevel", FEATURE_STATES.ACTIVE, self.Reason, "Ready", self.VerificationNote)
         end
     end
-
-    Runtime:Debug("AutoLevel", ("FSM: %s -> %s (%s)"):format(tostring(self.State), tostring(nextState), tostring(reason or "")))
-    self.State = nextState
-    self.StateEnteredAt = os.clock()
-    if reason ~= nil then
-        self.Reason = reason
-    end
-    if verifyNote ~= nil then
-        self.VerificationNote = verifyNote
-    end
-    self:_emitStatus()
     return true
 end
 
@@ -40443,14 +40799,18 @@ function AutoLevelEngine:_step(myToken)
     if st == AUTO_LEVEL_STATES.INITIALIZING then
         self.RetryCount = 0
         self._lastQuestAttemptAt = 0
-        if Discovery.LastScanAt == 0 and not Discovery.LastScanCancelled then
-            if not Discovery.IsScanning and not self._initScanTriggered then
-                self._initScanTriggered = true
+        local now = os.clock()
+        local emptyWorld = (#Discovery.Islands == 0 and #Discovery.Enemies == 0)
+        if (Discovery.LastScanAt == 0 or emptyWorld) and not Discovery.LastScanCancelled then
+            if not Discovery.IsScanning and (now - (self._lastInitScanAt or 0)) >= 8.0 then
+                self._lastInitScanAt = now
                 Runtime:Spawn("AutoLevelInitScan", function()
-                    Discovery:ScanWorkspace(false, false)
+                    Discovery:ScanWorkspace(false, true)
                 end)
             end
             if Discovery.IsScanning then
+                self.StateEnteredAt = now
+                Runtime:SetFeatureState("AutoLevel", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for World Discovery scan", "Scanning")
                 return 0.25
             end
         end
@@ -40462,7 +40822,7 @@ function AutoLevelEngine:_step(myToken)
             self.RetryCount += 1
             self:Transition(
                 AUTO_LEVEL_STATES.ERROR_RECOVERY,
-                "Player level unverified (" .. tostring(State.PlayerLevelSource) .. ")",
+                "Waiting: Player level unverified (" .. tostring(State.PlayerLevelSource) .. ")",
                 "UNVERIFIED"
             )
             return
@@ -40490,13 +40850,24 @@ function AutoLevelEngine:_step(myToken)
         State.AutoLevelRouteReason = routeReason or stage.Island
 
         if stage.DiscoveryStatus == "NOT FOUND" and stage.MatchedMobCount == 0 then
-            self.RetryCount += 1
-            self:Transition(
-                AUTO_LEVEL_STATES.ERROR_RECOVERY,
-                ("Stage '%s' not found in Workspace"):format(stage.Island),
-                stage.VerificationStatus
-            )
-            return
+            if #Discovery.Enemies > 0 and (State.AutoLevelMobPreview or State.AutoLevelQuestFallbackMob) then
+                -- World has live enemies on a different island/container; pick nearest populated stage instead of stalling
+                local fallbackStage = ProgressionDB:SelectBestStage(State.PlayerLevel, root and root.Position or nil, Discovery, nil)
+                if fallbackStage and (fallbackStage.MatchedMobCount > 0 or fallbackStage.MatchedIsland) then
+                    self.CurrentStage = fallbackStage
+                    stage = fallbackStage
+                    State.AutoLevelRouteReason = fallbackStage.Island .. " [LiveFallback]"
+                end
+            end
+            if stage.DiscoveryStatus == "NOT FOUND" and stage.MatchedMobCount == 0 then
+                self.RetryCount += 1
+                self:Transition(
+                    AUTO_LEVEL_STATES.ERROR_RECOVERY,
+                    ("Waiting: Stage '%s' not yet in Workspace"):format(stage.Island),
+                    stage.VerificationStatus
+                )
+                return
+            end
         end
 
         self.RetryCount = 0
@@ -40589,9 +40960,28 @@ function AutoLevelEngine:_step(myToken)
             self.CurrentMob = mob
             self.RetryCount = 0
             self:Transition(AUTO_LEVEL_STATES.TRAVELING_TO_TARGET, "Targeting " .. mob.Name, "PARTIALLY VERIFIED (Smart Target)")
-        elseif self:IsTimedOut() then
-            self.RetryCount += 1
-            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "No alive mobs in stage — re-evaluating", "UNVERIFIED")
+        else
+            local root = CharacterUtil.GetRoot()
+            local stage = self.CurrentStage
+            local islCf = stage and stage.MatchedIsland and stage.MatchedIsland.CFrame or nil
+            if root and islCf and (islCf.Position - root.Position).Magnitude > 250 then
+                if FeatureCoordinator:CanUseMovement("AutoLevel", true) then
+                    self.StateEnteredAt = os.clock()
+                    Runtime:SetFeatureState("AutoLevel", FEATURE_STATES.ACTIVE, "Traveling to " .. stage.Island, "Ready")
+                    Movement:DriveTween("AutoLevel", islCf * CFrame.new(0, 14, 0), State.TweenSpeed, { ArrivalDist = 120 })
+                else
+                    self.StateEnteredAt = os.clock()
+                    Runtime:SetFeatureState("AutoLevel", FEATURE_STATES.IDLE, "Yielding travel (" .. tostring(State.CoordOwner) .. ")", "Ready")
+                end
+                return 0.25
+            end
+            if Discovery._lowEndEnemyQueue and #Discovery._lowEndEnemyQueue > 0 then
+                Discovery:FlushLowEndQueue(true)
+            end
+            if self:IsTimedOut() then
+                self.RetryCount += 1
+                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Waiting: No alive mobs at " .. tostring(stage and stage.Island or "stage"), "UNVERIFIED")
+            end
         end
 
     elseif st == AUTO_LEVEL_STATES.TRAVELING_TO_TARGET then
@@ -40603,8 +40993,13 @@ function AutoLevelEngine:_step(myToken)
             return
         end
         if not root then
-            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Character root missing")
+            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Waiting: Character root missing")
             return
+        end
+        if not FeatureCoordinator:CanUseMovement("AutoLevel", true) then
+            self.StateEnteredAt = os.clock()
+            Runtime:SetFeatureState("AutoLevel", FEATURE_STATES.IDLE, "Yielding movement to " .. tostring(State.CoordOwner), "Ready")
+            return 0.25
         end
         if self:IsTimedOut() then
             Movement:Cancel()
@@ -40613,24 +41008,22 @@ function AutoLevelEngine:_step(myToken)
             return
         end
 
-        if FeatureCoordinator:CanUseMovement("AutoLevel", true) then
-            local stageMinLv = self.CurrentStage and self.CurrentStage.MinLevel or 0
-            local safeY = State.AutoLevelSafeMode and (stageMinLv >= 325 and 11 or 9) or nil
-            local moveState = Movement:DriveCombatPosition("AutoLevel", mob, State.TweenSpeed, {
-                SafeY = safeY,
-                SafeZ = 4,
-                AttackRange = math.max(State.AutoLevelAttackDist or 12, 6),
-                HoldRange = math.max((State.AutoLevelAttackDist or 12) + 4, 14),
-                ArrivalDist = 7,
-            })
-            if moveState == "Arrived" or moveState == "InRange" then
-                self:Transition(AUTO_LEVEL_STATES.FARMING, "Engaging " .. mob.Name, "PARTIALLY VERIFIED (Active)")
-            elseif moveState == "Stalled" then
-                self.CurrentMob = nil
-                self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Travel stalled — selecting alternate target")
-            elseif moveState == "NoChar" then
-                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Character missing")
-            end
+        local stageMinLv = self.CurrentStage and self.CurrentStage.MinLevel or 0
+        local safeY = State.AutoLevelSafeMode and (stageMinLv >= 325 and 11 or 9) or nil
+        local moveState = Movement:DriveCombatPosition("AutoLevel", mob, State.TweenSpeed, {
+            SafeY = safeY,
+            SafeZ = 4,
+            AttackRange = math.max(State.AutoLevelAttackDist or 12, 6),
+            HoldRange = math.max((State.AutoLevelAttackDist or 12) + 4, 14),
+            ArrivalDist = 7,
+        })
+        if moveState == "Arrived" or moveState == "InRange" then
+            self:Transition(AUTO_LEVEL_STATES.FARMING, "Engaging " .. mob.Name, "PARTIALLY VERIFIED (Active)")
+        elseif moveState == "Stalled" then
+            self.CurrentMob = nil
+            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Travel stalled — selecting alternate target")
+        elseif moveState == "NoChar" then
+            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Waiting: Character missing")
         end
 
     elseif st == AUTO_LEVEL_STATES.FARMING then
@@ -40704,17 +41097,41 @@ function AutoLevelEngine:_step(myToken)
         self:Transition(AUTO_LEVEL_STATES.IDENTIFYING_ISLAND, "Progression updated for Lv " .. tostring(State.PlayerLevel))
 
     elseif st == AUTO_LEVEL_STATES.ERROR_RECOVERY then
-        if self.RetryCount > self.MaxRetries then
-            self:Transition(
-                AUTO_LEVEL_STATES.ERROR_RECOVERY,
-                self.Reason .. " (Retries paused — waiting)",
-                self.VerificationNote
-            )
-            return 2.5
-        end
         local now = os.clock()
+        if self.RetryCount > self.MaxRetries then
+            if (now - (self._lastRevalAt or 0)) < 5.0 then
+                return 0.5
+            end
+            self._lastRevalAt = now
+            pcall(Discovery.RefreshStats, Discovery)
+            pcall(Discovery.RefreshQuestStatus, Discovery, true)
+            if (#Discovery.Islands == 0 and #Discovery.Enemies == 0) and not Discovery.IsScanning and (now - (self._lastRecoveryScanAt or 0)) >= 12.0 then
+                self._lastRecoveryScanAt = now
+                Runtime:Spawn("AutoLevelRecoveryScan", function()
+                    Discovery:ScanWorkspace(false, true)
+                end)
+                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Revalidating Workspace (Discovery scan)", "SCANNING")
+                return 1.0
+            end
+            local charOk = CharacterUtil.GetRoot() ~= nil and CharacterUtil.GetHumanoid() ~= nil and CharacterUtil.GetHumanoid().Health > 0
+            local lvlOk = type(State.PlayerLevel) == "number"
+            local worldOk = #Discovery.Islands > 0 or #Discovery.Enemies > 0
+            if charOk and lvlOk and worldOk then
+                self.RetryCount = 0
+                self._recoveryUntil = nil
+                if myToken == self._token and Runtime:IsEnabled("AutoLevel") then
+                    self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Dependencies verified — resuming", "PARTIALLY VERIFIED")
+                end
+                return 0.25
+            end
+            local missing = (not charOk and "Waiting: Character")
+                or (not lvlOk and "Waiting: PlayerLevel stat/HUD")
+                or "Waiting: Stage Islands/Enemies"
+            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, missing, lvlOk and "PARTIALLY VERIFIED" or "UNVERIFIED")
+            return 1.5
+        end
         if not self._recoveryUntil or self._recoveryUntil < now - 10 then
-            local backoff = math.min(1.0 + self.RetryCount * 0.75, 4.0)
+            local backoff = math.min(1.0 + self.RetryCount * 0.9, 5.0)
             self._recoveryUntil = now + backoff
             return math.min(backoff, 0.5)
         elseif now < self._recoveryUntil then
@@ -40722,6 +41139,7 @@ function AutoLevelEngine:_step(myToken)
         end
         self._recoveryUntil = nil
         if myToken == self._token and Runtime:IsEnabled("AutoLevel") then
+            pcall(Discovery.RefreshStats, Discovery)
             self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Retrying (" .. self.RetryCount .. "/" .. self.MaxRetries .. ")")
         end
     end
@@ -40789,8 +41207,7 @@ local function isValidCombatant(entry)
         and entry.Humanoid.Health > 0
 end
 
-local BossManager
-local CombatEngine = {
+CombatEngine = {
     Status = "Idle",
     ActiveTargetName = "None",
     ActiveTargetDist = nil,
@@ -40837,8 +41254,23 @@ function CombatEngine:_setStatus(status, targetName, targetDist, lastAction)
         return
     end
     self._lastSig = sig
-    for _, fn in ipairs(self._statusListeners) do
-        pcall(fn, self)
+    local listeners = self._statusListeners
+    Runtime:DeferUi(function()
+        for _, fn in ipairs(listeners) do
+            pcall(fn, self)
+        end
+    end)
+end
+
+function CombatEngine:_syncRuntimeStates(stateName, reason, depState, verifyReason, isSuccess)
+    for _, fid in ipairs({ "CombatAutoEquip", "LocalAutoAttack", "CombatAutoSkill" }) do
+        if Runtime:IsEnabled(fid) then
+            if isSuccess then
+                Runtime:RecordFeatureSuccess(fid, reason, verifyReason)
+            else
+                Runtime:SetFeatureState(fid, stateName, reason, depState, verifyReason)
+            end
+        end
     end
 end
 
@@ -41176,6 +41608,7 @@ function CombatEngine:SyncWorker()
             if not char or not hum or not root or hum.Health <= 0 then
                 self._cachedTarget = nil
                 State.CombatActiveAction = "Paused"
+                self:_syncRuntimeStates(FEATURE_STATES.WAITING_DEPENDENCY, "Character dead / respawning", "NoCharacter", "Waiting character", false)
                 self:_setStatus("Paused (Dead / Respawning)", "None", nil, "Waiting")
                 return 0.25
             end
@@ -41189,6 +41622,13 @@ function CombatEngine:SyncWorker()
             local toolInfo = self:ClassifyTool(eqTool)
             State.WeaponCategory = toolInfo.Class .. (toolInfo.Mastery and (" (M" .. tostring(toolInfo.Mastery) .. ")") or "")
 
+            if Discovery.LastScanAt == 0 and not Discovery.IsScanning and (now - (self._lastInitScanAt or 0)) >= 8.0 then
+                self._lastInitScanAt = now
+                Runtime:Spawn("CombatInitScan", function()
+                    Discovery:ScanWorkspace(false, false)
+                end)
+            end
+
             local target, dist = self:FindTarget(root.Position)
             local targetLabel = target and target.Name or "None"
             local attackOn = Runtime:IsEnabled("LocalAutoAttack")
@@ -41196,10 +41636,19 @@ function CombatEngine:SyncWorker()
             local canAct = (not State.CombatRequireTarget) or (target ~= nil)
 
             if not (attackOn or skillOn) then
+                self:_syncRuntimeStates(FEATURE_STATES.ACTIVE, eqTool and ("Held: " .. eqTool.Name) or "Equipping tool", "Ready", "AutoEquip", true)
                 self:_setStatus("Auto Equip Active", targetLabel, dist, eqTool and ("Held: " .. eqTool.Name) or "Equipping")
             elseif not canAct then
                 State.CombatActiveAction = "Waiting"
+                local reason = (#Discovery.Enemies == 0 and #Discovery.Bosses == 0)
+                    and "No discovered enemies/bosses in range"
+                    or ("Waiting for target <= " .. tostring(State.CombatMaxDistance or 80) .. " st")
+                self:_syncRuntimeStates(FEATURE_STATES.IDLE, reason, (#Discovery.Enemies + #Discovery.Bosses) > 0 and "Ready" or "NoTargets", reason, false)
                 self:_setStatus("Waiting for Target", "None", nil, "Range Guard")
+            elseif attackOn and not eqTool and not skillOn and (not Compat.Caps.mouse1click or (Compat.Caps.isrbxactive and not Compat._fn.isrbxactive())) then
+                State.CombatActiveAction = "Equip Tool"
+                self:_syncRuntimeStates(FEATURE_STATES.WAITING_DEPENDENCY, "Equip a Tool or enable Auto Equip", "NoTool", "No equipped weapon", false)
+                self:_setStatus("Equip Tool Required", targetLabel, dist, "No Equipped Tool")
             else
                 local clusterCount = (target and target.Root) and TargetSelector:CountNearbyMobs(target.Root.Position, 22) or 1
                 local didAct, actLabel = false, nil
@@ -41219,9 +41668,19 @@ function CombatEngine:SyncWorker()
                 end
                 if didAct and actLabel then
                     State.CombatActiveAction = actLabel
+                    self:_syncRuntimeStates(FEATURE_STATES.ACTIVE, actLabel, "Ready", target and ("Target: " .. target.Name) or "Free combat", true)
+                else
+                    self:_syncRuntimeStates(FEATURE_STATES.ACTIVE, "Cooldown / Holding", "Ready", targetLabel, false)
                 end
                 local label = target and ("Engaging " .. target.Name) or "Free Swing / Skill"
                 self:_setStatus(label, targetLabel, dist, didAct and actLabel or self.LastAction)
+            end
+            for _, fid in ipairs({ "CombatAutoEquip", "LocalAutoAttack", "CombatAutoSkill" }) do
+                local f = Runtime.Features[fid]
+                if f and f.Enabled then
+                    f.ExecutionCount = (f.ExecutionCount or 0) + 1
+                    f.LastRunAt = now
+                end
             end
             return math.min(math.max(State.LocalAttackInterval, 0.08), math.max(State.PollInterval, 0.1))
         end,
@@ -41260,9 +41719,12 @@ function BossManager:OnStatusChanged(fn)
 end
 
 function BossManager:_emitStatus()
-    for _, fn in ipairs(self._statusListeners) do
-        pcall(fn, self)
-    end
+    local listeners = self._statusListeners
+    Runtime:DeferUi(function()
+        for _, fn in ipairs(listeners) do
+            pcall(fn, self)
+        end
+    end)
 end
 
 function BossManager:ClassifyBoss(bossName)
@@ -41766,6 +42228,7 @@ function BossManager:StartAutoBoss()
             if not char or not root or not hum or hum.Health <= 0 or self._deadPaused then
                 self.CurrentTarget = nil
                 self.Status = "Paused (Dead / Respawning)"
+                Runtime:SetFeatureState("AutoBoss", FEATURE_STATES.WAITING_DEPENDENCY, self.Status, "NoCharacter")
                 self:_emitStatus()
                 return 0.35
             end
@@ -41778,11 +42241,18 @@ function BossManager:StartAutoBoss()
                 Movement.Phase = "Evading"
                 root.CFrame = lowTarget.Root.CFrame * CFrame.new(0, isSeaEvent and 34 or 28, 0)
                 self.Status = "Safe Mode Evade (Low HP)"
+                Runtime:RecordFeatureSuccess("AutoBoss", self.Status, "Evading")
                 self:_emitStatus()
                 return 0.35
             end
 
             local now = os.clock()
+            if Discovery.LastScanAt == 0 and not Discovery.IsScanning and (now - (self._lastInitScanAt or 0)) >= 8.0 then
+                self._lastInitScanAt = now
+                Runtime:Spawn("BossInitScan", function()
+                    Discovery:ScanWorkspace(false, false)
+                end)
+            end
             local target = self.CurrentTarget
             if not TargetSelector.IsTargetValid(target) or (now - lastSelectAt) >= 0.75 then
                 lastSelectAt = now
@@ -41798,6 +42268,7 @@ function BossManager:StartAutoBoss()
                 self.Status = (State.BossPriority == "Selected Boss" and (not State.SelectedBoss or State.SelectedBoss == ""))
                     and "Select a Boss First"
                     or "Waiting for Matching Boss"
+                Runtime:SetFeatureState("AutoBoss", FEATURE_STATES.IDLE, self.Status, "NoMatchingBoss", self.Status)
                 self:_emitStatus()
                 return math.max(State.PollInterval, 0.25)
             end
@@ -41805,6 +42276,7 @@ function BossManager:StartAutoBoss()
             self.CurrentTarget = target
             if not FeatureCoordinator:CanUseMovement("AutoBoss", true) then
                 self.Status = "Yielding (" .. tostring(State.CoordOwner) .. ")"
+                Runtime:SetFeatureState("AutoBoss", FEATURE_STATES.IDLE, self.Status, "Ready")
                 self:_emitStatus()
                 return 0.25
             end
@@ -41815,6 +42287,7 @@ function BossManager:StartAutoBoss()
             local dist = (root.Position - targetCf.Position).Magnitude
             if dist > 7 then
                 self.Status = ("Approaching %s (%.0f st)"):format(target.Name, dist)
+                Runtime:RecordFeatureSuccess("AutoBoss", self.Status, "Engaging " .. target.Name)
                 self:_emitStatus()
                 Movement:DriveCombatPosition("AutoBoss", target, State.TweenSpeed, {
                     SafeY = safeY,
@@ -41825,6 +42298,7 @@ function BossManager:StartAutoBoss()
             else
                 Movement.Phase = "HoldingPosition"
                 self.Status = ("Tracking %s (HP: %.0f)"):format(target.Name, target.Humanoid.Health)
+                Runtime:RecordFeatureSuccess("AutoBoss", self.Status, "Holding " .. target.Name)
                 self:_emitStatus()
                 faceTargetIfNeeded(root, Vector3.new(target.Root.Position.X, root.Position.Y, target.Root.Position.Z))
             end
@@ -41897,20 +42371,42 @@ local function registerAllFeatures(uiRefs)
         local cachedClosest = nil
         local cachedWanted = nil
         local lastLookupAt = 0
+        local lastInitScanAt = 0
         Runtime:SpawnFeatureLoop("AutoApproachEnemy", function(featToken)
             local wanted = State.SelectedEnemy
-            local root = CharacterUtil.GetRoot()
-            local hum = CharacterUtil.GetHumanoid()
-            if not wanted or not root or not hum or hum.Health <= 0 then
+            if not wanted then
                 cachedClosest = nil
                 TargetSelector._locks["AutoApproachEnemy"] = nil
                 FeatureCoordinator:Release("AutoApproachEnemy")
                 if Movement._owner == "AutoApproachEnemy" then
                     Movement:Cancel()
                 end
-                return 0.35
+                Runtime:SetFeatureState("AutoApproachEnemy", FEATURE_STATES.WAITING_DEPENDENCY, "Select an enemy target first", "NoTarget", "No enemy selected")
+                return 0.45
             end
             local now = os.clock()
+            if Discovery.LastScanAt == 0 and not Discovery.IsScanning then
+                if (now - lastInitScanAt) >= 8.0 then
+                    lastInitScanAt = now
+                    Runtime:Spawn("ApproachInitScan", function()
+                        Discovery:ScanWorkspace(false, true)
+                    end)
+                end
+                Runtime:SetFeatureState("AutoApproachEnemy", FEATURE_STATES.WAITING_DEPENDENCY, "Scanning world for enemies", "Scanning", "Waiting Discovery")
+                return 0.5
+            end
+            local root = CharacterUtil.GetRoot()
+            local hum = CharacterUtil.GetHumanoid()
+            if not root or not hum or hum.Health <= 0 then
+                cachedClosest = nil
+                TargetSelector._locks["AutoApproachEnemy"] = nil
+                FeatureCoordinator:Release("AutoApproachEnemy")
+                if Movement._owner == "AutoApproachEnemy" then
+                    Movement:Cancel()
+                end
+                Runtime:SetFeatureState("AutoApproachEnemy", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character / respawn", "NoCharacter", "Waiting character")
+                return 0.35
+            end
             if cachedWanted ~= wanted or not TargetSelector.IsTargetValid(cachedClosest) or (now - lastLookupAt) >= 0.75 then
                 cachedWanted = wanted
                 lastLookupAt = now
@@ -41927,6 +42423,7 @@ local function registerAllFeatures(uiRefs)
                     if Movement._owner == "AutoApproachEnemy" then
                         Movement:Cancel()
                     end
+                    Runtime:SetFeatureState("AutoApproachEnemy", FEATURE_STATES.IDLE, "Yielding movement (" .. tostring(State.CoordOwner) .. ")", "Ready", "Coordinated yield")
                     return 0.3
                 end
                 local moveState = Movement:DriveCombatPosition("AutoApproachEnemy", closest, State.TweenSpeed, {
@@ -41936,9 +42433,13 @@ local function registerAllFeatures(uiRefs)
                 })
                 if (moveState == "Arrived" or moveState == "InRange") and closest.Root and closest.Root.Parent then
                     faceTargetIfNeeded(root, closest.Root.Position)
+                    Runtime:RecordFeatureSuccess("AutoApproachEnemy", "In range of " .. tostring(closest.Name), "Positioned")
                 elseif moveState == "Stalled" then
                     TargetSelector._locks["AutoApproachEnemy"] = nil
                     cachedClosest = nil
+                    Runtime:SetFeatureState("AutoApproachEnemy", FEATURE_STATES.IDLE, "Repositioning after stall", "Ready", "Stall retry")
+                else
+                    Runtime:RecordFeatureSuccess("AutoApproachEnemy", "Approaching " .. tostring(closest.Name), "Traveling")
                 end
             else
                 TargetSelector._locks["AutoApproachEnemy"] = nil
@@ -41946,6 +42447,7 @@ local function registerAllFeatures(uiRefs)
                 if Movement._owner == "AutoApproachEnemy" then
                     Movement:Cancel()
                 end
+                Runtime:SetFeatureState("AutoApproachEnemy", FEATURE_STATES.IDLE, Discovery.IsScanning and "Scanning enemies..." or ("No " .. tostring(wanted) .. " in range"), #Discovery.Enemies > 0 and "Ready" or "NoTargets", "No target match")
             end
         end, function()
             return math.max(State.PollInterval, 0.1)
@@ -41969,6 +42471,7 @@ local function registerAllFeatures(uiRefs)
         if not Compat.Caps.keyclick then
             Runtime:Notify("Errors", "Auto Skill Unavailable", "Executor keyclick() API is missing.", "Warning", 3)
             Runtime:SetFeature("CombatAutoSkill", false)
+            Runtime:RecordFeatureError("CombatAutoSkill", "Executor keyclick() API missing", false)
             local flag = Runtime.Library and Runtime.Library.Flags and Runtime.Library.Flags["Combat_AutoSkill"]
             if flag and type(flag.Set) == "function" then
                 pcall(flag.Set, flag, false, true)
@@ -42019,6 +42522,7 @@ local function registerAllFeatures(uiRefs)
     local fruitCooldowns = setmetatable({}, { __mode = "k" })
     local dropCooldowns = setmetatable({}, { __mode = "k" })
     local _collectorTargets = {}
+    local _collectorScanAt = {}
     local _lastUnderwaterGuardAt = 0
     Runtime._onResetState = function(preserveLogs)
         table.clear(chestCooldowns)
@@ -42114,12 +42618,29 @@ local function registerAllFeatures(uiRefs)
     end
 
     local function collectNearestFromList(featureId, entries, cooldowns, cooldownSec, maxDist, extraValidFn, lootKind)
+        local now = os.clock()
+        if Discovery.LastScanAt == 0 and not Discovery.IsScanning then
+            if (now - (_collectorScanAt[featureId] or 0)) >= 8.0 then
+                _collectorScanAt[featureId] = now
+                Runtime:Spawn("CollectorInitScan", function()
+                    Discovery:ScanWorkspace(false, true)
+                end)
+            end
+            _collectorTargets[featureId] = nil
+            FeatureCoordinator:Release(featureId)
+            if Movement._owner == featureId then
+                Movement:Cancel()
+            end
+            Runtime:SetFeatureState(featureId, FEATURE_STATES.WAITING_DEPENDENCY, "Scanning world for " .. tostring(lootKind or "loot"), "Scanning", "Waiting Discovery")
+            return false
+        end
         if #entries == 0 then
             _collectorTargets[featureId] = nil
             FeatureCoordinator:Release(featureId)
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
+            Runtime:SetFeatureState(featureId, FEATURE_STATES.IDLE, Discovery.IsScanning and ("Scanning " .. tostring(lootKind or "loot") .. "...") or ("No " .. tostring(lootKind or "loot") .. "s found"), "Ready", "Empty list")
             return false
         end
         local root = CharacterUtil.GetRoot()
@@ -42130,9 +42651,9 @@ local function registerAllFeatures(uiRefs)
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
+            Runtime:SetFeatureState(featureId, FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character / respawn", "NoCharacter", "Waiting character")
             return false
         end
-        local now = os.clock()
         local limit = maxDist or math.huge
         local bestEntry, bestPart = nil, nil
         local skippedUnderwater = false
@@ -42190,16 +42711,19 @@ local function registerAllFeatures(uiRefs)
                 _lastUnderwaterGuardAt = now
                 Runtime:Notify("Discovery", "Underwater Safety Guard", "Skipped sunken underwater chest because Diving Mask is not detected.", "Warning", 4)
             end
+            Runtime:SetFeatureState(featureId, FEATURE_STATES.IDLE, skippedUnderwater and "Underwater chest skipped (No Diving Mask)" or ("No reachable " .. tostring(lootKind or "loot")), "Ready", skippedUnderwater and "Safety guard" or "All on cooldown")
             return false
         end
         if not FeatureCoordinator:CanUseMovement(featureId, true) then
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
+            Runtime:SetFeatureState(featureId, FEATURE_STATES.IDLE, "Yielding movement (" .. tostring(State.CoordOwner) .. ")", "Ready", "Coordinated yield")
             return false
         end
         local pickedInst = bestEntry.Instance
         local pickedName = bestEntry.Name
+        Runtime:RecordFeatureSuccess(featureId, "Collecting " .. tostring(pickedName), "Active")
         Movement:DriveTween(featureId, bestPart.CFrame * CFrame.new(0, 3, 0), State.TweenSpeed, {
             ArrivalDist = 6,
             OnArrived = function()
@@ -42213,6 +42737,9 @@ local function registerAllFeatures(uiRefs)
                 local okAct = activateWorldTarget(pickedInst, curRoot)
                 if okAct and lootKind then
                     Discovery:RecordLoot(lootKind, pickedName)
+                end
+                if okAct then
+                    Runtime:RecordFeatureSuccess(featureId, "Collected " .. tostring(pickedName), "Collected")
                 end
                 cooldowns[pickedInst] = os.clock() + (okAct and (cooldownSec or 45) or 8)
             end,
@@ -42293,6 +42820,11 @@ local function registerAllFeatures(uiRefs)
         if h.WalkSpeed ~= target then
             h.WalkSpeed = target
         end
+        local feat = Runtime.Features["WalkSpeed"]
+        if feat then
+            feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+        end
+        Runtime:RecordFeatureSuccess("WalkSpeed", "WalkSpeed=" .. tostring(target), "Applied")
     end
     local function bindWalkSpeedChar(char)
         Runtime:ClearBucket("WalkSpeedWatch")
@@ -42301,6 +42833,9 @@ local function registerAllFeatures(uiRefs)
         end
         local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
         if not h or Runtime.Destroyed or not Runtime:IsEnabled("WalkSpeed") then
+            if Runtime:IsEnabled("WalkSpeed") then
+                Runtime:SetFeatureState("WalkSpeed", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for Humanoid", "NoCharacter", "Humanoid missing")
+            end
             return
         end
         applyWalkSpeed(h)
@@ -42314,10 +42849,13 @@ local function registerAllFeatures(uiRefs)
             if initChar:FindFirstChildOfClass("Humanoid") then
                 bindWalkSpeedChar(initChar)
             else
+                Runtime:SetFeatureState("WalkSpeed", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for Humanoid", "NoCharacter", "Waiting Humanoid")
                 Runtime:Spawn("WalkSpeedWatch", function()
                     bindWalkSpeedChar(initChar)
                 end)
             end
+        else
+            Runtime:SetFeatureState("WalkSpeed", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character", "NoCharacter", "Waiting CharacterAdded")
         end
         Runtime:TrackConnection("WalkSpeed", LocalPlayer.CharacterAdded:Connect(function(newChar)
             Runtime:Spawn("WalkSpeedWatch", function()
@@ -42352,6 +42890,11 @@ local function registerAllFeatures(uiRefs)
         if h.JumpPower ~= target then
             h.JumpPower = target
         end
+        local feat = Runtime.Features["JumpPower"]
+        if feat then
+            feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+        end
+        Runtime:RecordFeatureSuccess("JumpPower", "JumpPower=" .. tostring(target), "Applied")
     end
     local function bindJumpPowerChar(char)
         Runtime:ClearBucket("JumpPowerWatch")
@@ -42360,6 +42903,9 @@ local function registerAllFeatures(uiRefs)
         end
         local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
         if not h or Runtime.Destroyed or not Runtime:IsEnabled("JumpPower") then
+            if Runtime:IsEnabled("JumpPower") then
+                Runtime:SetFeatureState("JumpPower", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for Humanoid", "NoCharacter", "Humanoid missing")
+            end
             return
         end
         applyJumpPower(h)
@@ -42376,10 +42922,13 @@ local function registerAllFeatures(uiRefs)
             if initChar:FindFirstChildOfClass("Humanoid") then
                 bindJumpPowerChar(initChar)
             else
+                Runtime:SetFeatureState("JumpPower", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for Humanoid", "NoCharacter", "Waiting Humanoid")
                 Runtime:Spawn("JumpPowerWatch", function()
                     bindJumpPowerChar(initChar)
                 end)
             end
+        else
+            Runtime:SetFeatureState("JumpPower", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character", "NoCharacter", "Waiting CharacterAdded")
         end
         Runtime:TrackConnection("JumpPower", LocalPlayer.CharacterAdded:Connect(function(newChar)
             Runtime:Spawn("JumpPowerWatch", function()
@@ -42397,9 +42946,15 @@ local function registerAllFeatures(uiRefs)
             local hum = CharacterUtil.GetHumanoid()
             if hum and hum.Health > 0 then
                 hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                local feat = Runtime.Features["InfJump"]
+                if feat then
+                    feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+                end
+                Runtime:RecordFeatureSuccess("InfJump", "Jumping", "JumpRequest handled")
             end
         end)
         Runtime:TrackConnection("InfJump", conn)
+        Runtime:RecordFeatureSuccess("InfJump", "Listening for JumpRequest", "Hooked")
     end)
 
     -- Noclip (cached BasePart tracking — avoids per-frame char:GetDescendants() allocation)
@@ -42460,16 +43015,23 @@ local function registerAllFeatures(uiRefs)
             lastChar = nil
         end)
 
+        local lastSyncAt = 0
         local conn = RunService.Stepped:Connect(function()
             if Movement._activeTween ~= nil then
                 return
             end
+            local now = os.clock()
             local char = CharacterUtil.GetCharacter()
             if not char then
+                if (now - lastSyncAt) >= 1.0 then
+                    lastSyncAt = now
+                    Runtime:SetFeatureState("Noclip", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character", "NoCharacter", "Waiting character")
+                end
                 return
             end
             if char ~= lastChar then
                 bindChar(char)
+                lastSyncAt = 0
             end
             for i = #charParts, 1, -1 do
                 local part = charParts[i]
@@ -42479,14 +43041,28 @@ local function registerAllFeatures(uiRefs)
                     part.CanCollide = false
                 end
             end
+            if (now - lastSyncAt) >= 1.0 then
+                lastSyncAt = now
+                local feat = Runtime.Features["Noclip"]
+                if feat then
+                    feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+                end
+                Runtime:RecordFeatureSuccess("Noclip", ("Noclip active (%d parts)"):format(#charParts), "Stepped active")
+            end
         end)
         Runtime:TrackConnection("Noclip", conn)
+        if not CharacterUtil.GetCharacter() then
+            Runtime:SetFeatureState("Noclip", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character", "NoCharacter", "Waiting character")
+        else
+            Runtime:RecordFeatureSuccess("Noclip", "Noclip ready", "Stepped hooked")
+        end
     end)
 
     -- Fly
     Runtime:RegisterFeature("Fly", function()
         local bv = nil
         local bg = nil
+        local lastSyncAt = 0
 
         local function cleanupBodyMovers()
             if bv then
@@ -42506,14 +43082,20 @@ local function registerAllFeatures(uiRefs)
         Runtime:TrackCleanup("Fly", cleanupBodyMovers)
 
         local conn = RunService.RenderStepped:Connect(function()
+            local now = os.clock()
             local root = CharacterUtil.GetRoot()
             local hum = CharacterUtil.GetHumanoid()
             local cam = Workspace.CurrentCamera
             if not root or not hum or not cam or hum.Health <= 0 then
+                if (now - lastSyncAt) >= 1.0 then
+                    lastSyncAt = now
+                    Runtime:SetFeatureState("Fly", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character / camera", "NoCharacter", "Waiting dependencies")
+                end
                 return
             end
             if not bv or bv.Parent ~= root then
                 cleanupBodyMovers()
+                lastSyncAt = 0
                 bv = Instance.new("BodyVelocity")
                 bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
                 bv.Velocity = Vector3.zero
@@ -42568,9 +43150,22 @@ local function registerAllFeatures(uiRefs)
             if bv and bg then
                 bv.Velocity = moveDir
                 bg.CFrame = cam.CFrame
+                if (now - lastSyncAt) >= 1.0 then
+                    lastSyncAt = now
+                    local feat = Runtime.Features["Fly"]
+                    if feat then
+                        feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+                    end
+                    Runtime:RecordFeatureSuccess("Fly", "Flying (Speed=" .. tostring(State.FlySpeed) .. ")", "BodyVelocity active")
+                end
             end
         end)
         Runtime:TrackConnection("Fly", conn)
+        if not CharacterUtil.GetRoot() or not CharacterUtil.GetHumanoid() or not Workspace.CurrentCamera then
+            Runtime:SetFeatureState("Fly", FEATURE_STATES.WAITING_DEPENDENCY, "Waiting for character / camera", "NoCharacter", "Waiting dependencies")
+        else
+            Runtime:RecordFeatureSuccess("Fly", "Fly ready", "RenderStepped hooked")
+        end
     end)
 
     -- Shared Lighting Baseline (prevents Fullbright / LowGfx restore conflicts)
@@ -42610,6 +43205,11 @@ local function registerAllFeatures(uiRefs)
         Lighting.FogEnd = 100000
         Lighting.GlobalShadows = false
         Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+        local feat = Runtime.Features["Fullbright"]
+        if feat then
+            feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+        end
+        Runtime:RecordFeatureSuccess("Fullbright", "Lighting override applied", "Active")
     end, function()
         Runtime:RestoreBackup("Fullbright")
         if Runtime:IsEnabled("LowGfx") then
@@ -42738,7 +43338,15 @@ local function registerAllFeatures(uiRefs)
                     sliceStart = os.clock()
                 end
             end
+            if not Runtime.Destroyed and featToken == Runtime:GetFeatureToken("LowGfx") and Runtime:IsEnabled("LowGfx") then
+                Runtime:RecordFeatureSuccess("LowGfx", ("LowGfx complete (%d parts)"):format(partCount), "Completed")
+            end
         end)
+        local feat = Runtime.Features["LowGfx"]
+        if feat then
+            feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+        end
+        Runtime:RecordFeatureSuccess("LowGfx", "Applying LowGfx optimization", "Running")
     end, function()
         Runtime:RestoreBackup("LowGfx")
     end)
@@ -42748,14 +43356,17 @@ local function registerAllFeatures(uiRefs)
         if not (Compat.Caps.getconnections or Compat.Caps.virtualuser) then
             Runtime:Notify("Errors", "Anti-AFK Unavailable", "Neither getconnections nor VirtualUser is available.", "Warning", 3)
             Runtime:SetFeature("AntiAFK", false)
+            Runtime:RecordFeatureError("AntiAFK", "Missing getconnections & VirtualUser", false)
             return
         end
         local disabled = Compat.DisableSignalConnections(LocalPlayer.Idled)
+        local usedVU = false
         if disabled == 0 and Compat.Caps.virtualuser then
             local okVU, vu = pcall(function()
                 return Compat.GetService("VirtualUser")
             end)
             if okVU and vu then
+                usedVU = true
                 local conn = LocalPlayer.Idled:Connect(function()
                     pcall(function()
                         vu:CaptureController()
@@ -42764,6 +43375,17 @@ local function registerAllFeatures(uiRefs)
                 end)
                 Runtime:TrackConnection("AntiAFK", conn)
             end
+        end
+        local feat = Runtime.Features["AntiAFK"]
+        if feat then
+            feat.ExecutionCount = (feat.ExecutionCount or 0) + 1
+        end
+        if disabled > 0 then
+            Runtime:RecordFeatureSuccess("AntiAFK", ("Disabled %d Idled hooks"):format(disabled), "Hooked")
+        elseif usedVU then
+            Runtime:RecordFeatureSuccess("AntiAFK", "VirtualUser Idled backup active", "Hooked")
+        else
+            Runtime:RecordFeatureSuccess("AntiAFK", "Anti-AFK listener active", "Hooked")
         end
     end)
 
@@ -45580,6 +46202,7 @@ local function buildUI()
         { Name = "Ping", Value = "N/A", Style = "Stat" },
         { Name = "LuaMem", Value = "N/A", Style = "Stat" },
         { Name = "ActiveLoops", Value = "0", Style = "Stat" },
+        { Name = "FeatHealth", Value = "0 Act | 0 Wait | 0 Fail", Style = "Badge", Tone = "Info" },
         { Name = "Workers", Value = "0", Style = "Stat" },
         { Name = "SchedTasks", Value = "0", Style = "Stat" },
         { Name = "SkippedTasks", Value = "0", Style = "Stat" },
@@ -45712,6 +46335,21 @@ local function buildUI()
         Search = false,
     })
 
+    local featureDiagTable = TabDebug:Table({
+        Name = "Feature Execution Diagnostics",
+        Columns = {
+            { Name = "Feature", Key = "Feature", Width = 118 },
+            { Name = "State", Key = "State", Width = 92 },
+            { Name = "Dep", Key = "Dep", Width = 78 },
+            { Name = "Exec", Key = "Exec", Width = 74 },
+            { Name = "Rec", Key = "Rec", Width = 44 },
+            { Name = "Reason", Key = "Reason" },
+        },
+        Rows = {},
+        MaxRows = 7,
+        Search = false,
+    })
+
     local perfWarnParagraph = TabDebug:Paragraph({
         Name = "Performance Warnings & Recent Errors",
         Content = Runtime:GetPerfWarningsText(),
@@ -45776,6 +46414,7 @@ local function buildUI()
     local lastDebugLogSig = nil
     local lastPerfWarnSig = nil
     local lastSchedSig = nil
+    local lastFeatDiagSig = nil
     local lastUiTelemetryAt = 0
     local lastDebugTelemetryAt = 0
     local dirtyLootTable = false
@@ -45837,7 +46476,23 @@ local function buildUI()
 
         local errTone = Runtime.ErrorCount == 0 and "Success" or "Error"
         uiRefs.SetStatus("Errors", Runtime.ErrorCount == 0 and "0 Errors" or (Runtime.ErrorCount .. " Error(s)"), errTone)
-        uiRefs.SetStatus("Runtime", #activeFeats > 0 and "Running" or "Healthy", #activeFeats > 0 and "Success" or "Info")
+        local diagRows, diagSum = Runtime:GetFeatureDiagnostics()
+        local runtimeStatusText = "Healthy"
+        local runtimeStatusTone = "Info"
+        if diagSum.Failed > 0 then
+            runtimeStatusText = ("Degraded (%d Fail)"):format(diagSum.Failed)
+            runtimeStatusTone = "Error"
+        elseif diagSum.Recovery > 0 then
+            runtimeStatusText = ("Recovering (%d)"):format(diagSum.Recovery)
+            runtimeStatusTone = "Warning"
+        elseif diagSum.Active > 0 then
+            runtimeStatusText = ("Running (%d Act)"):format(diagSum.Active)
+            runtimeStatusTone = "Success"
+        elseif diagSum.Waiting > 0 then
+            runtimeStatusText = ("Waiting Deps (%d)"):format(diagSum.Waiting)
+            runtimeStatusTone = "Warning"
+        end
+        uiRefs.SetStatus("Runtime", runtimeStatusText, runtimeStatusTone)
 
         if isTabVisible(TabTeleport) then
             local root = CharacterUtil.GetRoot()
@@ -45944,6 +46599,10 @@ local function buildUI()
             setDebugStatus("LuaMem", memMb and string.format("%.1f MB (%s, Peak %.1f)", memMb, Runtime.Perf.MemoryPressure or "Low", Runtime.Perf.PeakLuaMemMb or memMb) or "N/A")
             local activeStr = #activeFeats > 0 and (tostring(#activeFeats) .. " (" .. activeFeats[1] .. (#activeFeats > 1 and ",+" .. (#activeFeats - 1) or "") .. ")") or "0"
             setDebugStatus("ActiveLoops", activeStr)
+            local featDiagTone = diagSum.Failed > 0 and "Error" or (diagSum.Recovery > 0 and "Warning" or (diagSum.Active > 0 and "Success" or "Info"))
+            setDebugStatus("FeatHealth", ("%d Act | %d Wait | %d Idle | %d Rec | %d Fail"):format(
+                diagSum.Active, diagSum.Waiting, diagSum.Idle, diagSum.Recovery, diagSum.Failed
+            ), featDiagTone)
             setDebugStatus("Workers", tostring(activeWorkers))
             local snap = Runtime:GetSchedulerSnapshot()
             setDebugStatus("SchedTasks", ("%d / %d (%.1fms)"):format(snap.ActiveCount, snap.TotalCount, snap.LastFrameMs))
@@ -45991,6 +46650,16 @@ local function buildUI()
             if schedSig ~= lastSchedSig then
                 lastSchedSig = schedSig
                 schedulerTable:SetRows(snap.Rows)
+            end
+
+            local fParts = {}
+            for _, r in ipairs(diagRows) do
+                table.insert(fParts, r.Feature .. ":" .. r.State .. ":" .. r.Dep .. ":" .. r.Exec .. ":" .. r.Rec .. ":" .. r.Reason)
+            end
+            local featDiagSig = table.concat(fParts, "|")
+            if featDiagSig ~= lastFeatDiagSig then
+                lastFeatDiagSig = featDiagSig
+                featureDiagTable:SetRows(diagRows)
             end
 
             local warnText = Runtime:GetPerfWarningsText()
@@ -46186,6 +46855,7 @@ local function buildUI()
         lastDebugLogSig = nil
         lastPerfWarnSig = nil
         lastSchedSig = nil
+        lastFeatDiagSig = nil
         lastUiTelemetryAt = 0
         lastDebugTelemetryAt = 0
         dirtyLootTable = true
@@ -46214,8 +46884,23 @@ local function buildUI()
         local summary = ("%dE %dB %dN %dQ %dF %dC"):format(
             #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #(Discovery.QuestActors or {}), #Discovery.Fruits, #Discovery.Chests
         )
-        State.DiscoveryStatusText = summary
-        uiRefs.SetStatus("Discovery", summary, "Success")
+        local discDisp = summary
+        local discTone = "Success"
+        if Discovery.VerificationState == "Scanning" then
+            discDisp = "Scanning... (" .. summary .. ")"
+            discTone = "Warning"
+        elseif Discovery.VerificationState == "EmptyResult" then
+            discDisp = "Waiting World (" .. summary .. ")"
+            discTone = "Warning"
+        elseif Discovery.VerificationState == "Failed" then
+            discDisp = "Scan Failed"
+            discTone = "Error"
+        elseif Discovery.VerificationState == "Not Initialized" then
+            discDisp = "Not Initialized"
+            discTone = "Warning"
+        end
+        State.DiscoveryStatusText = discDisp
+        uiRefs.SetStatus("Discovery", discDisp, discTone)
         uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
         uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
 
@@ -46427,8 +47112,22 @@ local function buildUI()
             if Runtime.Destroyed then
                 return
             end
-            if uiRefs.FlushDiscoveryIfDirty then
-                uiRefs.FlushDiscoveryIfDirty()
+            local nowClock = os.clock()
+            local needsWorld = Discovery.LastScanAt == 0 or (#Discovery.Islands == 0 and #Discovery.Enemies == 0)
+            local needsStats = type(State.PlayerLevel) ~= "number"
+            if (needsWorld or needsStats) and not Discovery.IsScanning and (Runtime._autoScanAttempts or 0) < 3 and (nowClock - (Runtime._lastAutoScanAt or 0)) >= 8.0 then
+                Runtime._autoScanAttempts = (Runtime._autoScanAttempts or 0) + 1
+                Runtime._lastAutoScanAt = nowClock
+                if needsStats then
+                    Discovery:RefreshStats()
+                end
+                if needsWorld then
+                    Runtime:Spawn("AutoRevalidateScan", function()
+                        if not Runtime.Destroyed then
+                            refreshWorld(false, false, false)
+                        end
+                    end)
+                end
             end
             if Discovery.LastScanAt > 0 then
                 local prof = Runtime:GetProfileConfig()
@@ -46436,17 +47135,27 @@ local function buildUI()
                     Discovery:FlushLowEndQueue(false)
                 end
                 Discovery:UpdateCurrentIsland()
-                uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
-                uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
-                if isTabVisible(TabBosses) or isTabVisible(TabHome) or Runtime:IsEnabled("AutoBoss") then
-                    if uiRefs.UpdateBossUI then
-                        uiRefs.UpdateBossUI(false)
+            end
+            Runtime:DeferUi(function()
+                if Runtime.Destroyed then
+                    return
+                end
+                if uiRefs.FlushDiscoveryIfDirty then
+                    uiRefs.FlushDiscoveryIfDirty()
+                end
+                if Discovery.LastScanAt > 0 then
+                    uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
+                    uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
+                    if isTabVisible(TabBosses) or isTabVisible(TabHome) or Runtime:IsEnabled("AutoBoss") then
+                        if uiRefs.UpdateBossUI then
+                            uiRefs.UpdateBossUI(false)
+                        end
                     end
                 end
-            end
-            if uiRefs.SyncSystemTelemetry then
-                uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps)
-            end
+                if uiRefs.SyncSystemTelemetry then
+                    uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps)
+                end
+            end)
         end,
     })
 
@@ -46468,10 +47177,34 @@ local function buildUI()
         end,
     })
 
-    -- Initial batched scan (runs safely after UI mounts)
+    -- Synchronize default-on UI toggles (e.g. Misc_AntiAFK) with Runtime feature state at boot
+    local antiAfkFlag = Library.Flags and Library.Flags["Misc_AntiAFK"]
+    if antiAfkFlag and type(antiAfkFlag.Get) == "function" then
+        if antiAfkFlag:Get() == true and not Runtime:IsEnabled("AntiAFK") then
+            Runtime:SetFeature("AntiAFK", true)
+        end
+    elseif canAntiAfk and not Runtime:IsEnabled("AntiAFK") then
+        Runtime:SetFeature("AntiAFK", true)
+    end
+
+    -- Initial batched scan with bounded game & character readiness gate (max ~5s)
     Runtime:Spawn("InitialScan", function()
-        task.wait(0.2)
+        for _ = 1, 25 do
+            if Runtime.Destroyed then
+                return
+            end
+            local okLoaded, loaded = pcall(function()
+                return game:IsLoaded()
+            end)
+            local ready = Runtime:GetSystemReadiness()
+            if okLoaded and loaded and (ready.CharacterReady or LocalPlayer.Character ~= nil) then
+                break
+            end
+            task.wait(0.2)
+        end
+        task.wait(0.15)
         if not Runtime.Destroyed then
+            Discovery:RefreshStats()
             refreshWorld(true, false)
         end
     end)
