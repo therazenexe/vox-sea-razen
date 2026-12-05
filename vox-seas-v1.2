@@ -34141,6 +34141,91 @@ function VerifyRegistry:GetRows()
     return rows
 end
 
+local PERF_PROFILES = {
+    LOW = {
+        Name = "LOW",
+        MainIslandSyncSec = 4.0,       -- 3-5s target
+        EnemyFlushSec = 2.5,           -- 2-3s target
+        FruitDropFlushSec = 5.0,       -- 4-6s target
+        IslandDetectSec = 6.0,         -- 5-8s target
+        EspSyncSec = 2.5,
+        EspDrawingIntervalSec = 0.33,  -- ~3 Hz (2-4 Hz)
+        EspBillboardIntervalSec = 0.50,-- ~2 Hz (2-4 Hz)
+        EspMaxEntries = 15,
+        EspMaxDistance = 1800,
+        UiPollIntervalSec = 0.75,      -- ~1.3 Hz (1-2 Hz)
+        ScanBatchSize = 100,
+        ScanSliceBudgetSec = 0.0025,
+        BudgetMs = 2.5,
+        MaxTasks = 4,
+        SlowThresholdMs = 8.0,
+    },
+    BALANCED = {
+        Name = "BALANCED",
+        MainIslandSyncSec = 2.0,
+        EnemyFlushSec = 0.9,
+        FruitDropFlushSec = 2.0,
+        IslandDetectSec = 3.0,
+        EspSyncSec = 1.25,
+        EspDrawingIntervalSec = 0.033, -- ~30 Hz
+        EspBillboardIntervalSec = 0.30,
+        EspMaxEntries = 45,
+        EspMaxDistance = 3000,
+        UiPollIntervalSec = 0.40,      -- ~2.5 Hz
+        ScanBatchSize = 220,
+        ScanSliceBudgetSec = 0.0045,
+        BudgetMs = 4.5,
+        MaxTasks = 6,
+        SlowThresholdMs = 9.0,
+    },
+    HIGH = {
+        Name = "HIGH",
+        MainIslandSyncSec = 1.0,
+        EnemyFlushSec = 0,             -- Immediate incremental watch
+        FruitDropFlushSec = 0,         -- Immediate incremental watch
+        IslandDetectSec = 1.5,
+        EspSyncSec = 0.75,
+        EspDrawingIntervalSec = 0,     -- Full frame rate Drawing
+        EspBillboardIntervalSec = 0.20,
+        EspMaxEntries = 100,
+        EspMaxDistance = 10000,        -- Respects full user EspMaxDistance
+        UiPollIntervalSec = 0.25,
+        ScanBatchSize = 400,
+        ScanSliceBudgetSec = 0.007,
+        BudgetMs = 8.0,
+        MaxTasks = 8,
+        SlowThresholdMs = 12.0,
+    },
+}
+
+local LOW_END_PROFILE = {
+    MainIslandSyncSec = PERF_PROFILES.LOW.MainIslandSyncSec,
+    EnemyFlushSec = PERF_PROFILES.LOW.EnemyFlushSec,
+    FruitDropFlushSec = PERF_PROFILES.LOW.FruitDropFlushSec,
+    IslandDetectSec = PERF_PROFILES.LOW.IslandDetectSec,
+    EspSyncSec = PERF_PROFILES.LOW.EspSyncSec,
+    EspDrawingIntervalSec = PERF_PROFILES.LOW.EspDrawingIntervalSec,
+    EspBillboardIntervalSec = PERF_PROFILES.LOW.EspBillboardIntervalSec,
+    EspMaxEntries = PERF_PROFILES.LOW.EspMaxEntries,
+    EspMaxDistance = PERF_PROFILES.LOW.EspMaxDistance,
+    UiPollIntervalSec = PERF_PROFILES.LOW.UiPollIntervalSec,
+    DebugTelemetrySec = 1.0,       -- 1 Hz visible-only
+    ScanBatchSize = PERF_PROFILES.LOW.ScanBatchSize,
+    ScanSliceBudgetSec = PERF_PROFILES.LOW.ScanSliceBudgetSec,
+    CriticalSliceBudgetSec = 0.002,
+    BudgetMs = PERF_PROFILES.LOW.BudgetMs,
+    CriticalBudgetMs = 2.0,
+    FpsWindowSamples = 16,         -- 16 x 0.5s = 8.0s rolling window
+    CritThresholdFps = 15.0,
+    LowThresholdFps = 29.0,
+    BalancedDownThresholdFps = 44.0,
+    RecoverCritFps = 17.5,         -- Hysteresis above CRITICAL
+    RecoverNormalFps = 33.0,       -- Hysteresis above LOW
+    RecoverHighFps = 52.0,         -- Hysteresis above BALANCED
+    EnterHoldSec = 2.0,
+    RecoverHoldSec = 4.0,
+}
+
 local Runtime = {
     Destroyed = false,
     DebugMode = false,
@@ -34157,22 +34242,46 @@ local Runtime = {
     },
     Perf = {
         Fps = nil,
+        AvgFps = nil,
+        FpsTrend = 0,
+        FpsSamples = {},
+        FpsSampleIdx = 0,
+        FpsSampleCount = 0,
         MinFps = nil,
         PingMs = nil,
         LuaMemMb = 0,
         PeakLuaMemMb = 0,
+        MemoryPressure = "Low",
+        _lastMemCheckAt = 0,
+        _lastBacklogTotal = 0,
+        BacklogRate = 0,
         Throttled = false,
+        ActiveProfile = "BALANCED",
+        PerfState = "NORMAL",
+        StateChangedAt = 0,
+        LowSince = nil,
+        BalSince = nil,
+        CritSince = nil,
+        RecoverSince = nil,
+        RecoveryStage = 0,
+        RecoveryMultiplier = 1.0,
+        SuspendedDiscovery = false,
+        CriticalEspSuspended = false,
         LastThrottleWarnAt = 0,
         UpdatedAt = 0,
+        LastUiRefreshMs = 0,
+        MaxUiRefreshMs = 0,
     },
     Scheduler = {
         Tasks = {},
         TaskOrder = {},
+        _pumpSnapshot = {},
         Running = false,
         HeartbeatConn = nil,
         SlowThresholdMs = Compat.IsMobile() and 8.0 or 12.0,
         TotalCycles = 0,
         TotalExecutions = 0,
+        TotalSkipped = 0,
         OverBudgetFrames = 0,
         LastFrameMs = 0,
         FrameCount = 0,
@@ -34192,10 +34301,15 @@ local Runtime = {
     Backups = {},
     Window = nil,
     Library = nil,
+    _wasUiHidden = false,
     _onBeforeDestroy = nil,
     _onResetState = nil,
     _onStopDiscovery = nil,
     _onClearTempCaches = nil,
+    _onCriticalEnter = nil,
+    _onUiShown = nil,
+    _getScannerWorkerCount = nil,
+    _getBenchmarkExtra = nil,
     _charListeners = {},
     _diedListeners = {},
     _warnTimes = {},
@@ -34211,6 +34325,64 @@ function Runtime:Debug(tag, msg)
     if #self.DebugLogs > 120 then
         table.remove(self.DebugLogs, 1)
     end
+end
+
+function Runtime:GetBenchmarkSnapshot()
+    local sched = self.Scheduler
+    local snap = self:GetSchedulerSnapshot()
+    local extra = self._getBenchmarkExtra and self._getBenchmarkExtra() or {}
+    return {
+        Profile = self:GetActiveProfileName(),
+        PerfState = self.Perf.PerfState,
+        Fps = self.Perf.Fps,
+        AvgFps = self.Perf.AvgFps,
+        FpsTrend = self.Perf.FpsTrend or 0,
+        SchedulerFrameMs = sched.LastFrameMs or 0,
+        ScheduledActive = snap.ActiveCount or 0,
+        ScheduledTotal = snap.TotalCount or 0,
+        AvgTaskMs = snap.AvgTaskMs or 0,
+        MaxTaskMs = snap.MaxTaskMs or 0,
+        OverBudgetFrames = sched.OverBudgetFrames or 0,
+        SkippedTasks = sched.TotalSkipped or 0,
+        MainIslandAvgMs = snap.MainIslandAvgMs or 0,
+        MainIslandMaxMs = snap.MainIslandMaxMs or 0,
+        DiscoveryScanMs = extra.DiscoveryScanMs or 0,
+        UiRefreshMs = self.Perf.LastUiRefreshMs or 0,
+        UiRefreshMaxMs = self.Perf.MaxUiRefreshMs or 0,
+        EspSyncMs = extra.EspSyncMs or 0,
+        EspSyncMaxMs = extra.EspSyncMaxMs or 0,
+        EspActive = extra.EspActive or 0,
+        LuaMemMb = self.Perf.LuaMemMb,
+        PeakLuaMemMb = self.Perf.PeakLuaMemMb,
+        MemoryPressure = self.Perf.MemoryPressure or "Low",
+        ActiveConnections = self:GetManagedConnectionCount(),
+        CacheSizes = extra.CacheSizes or {},
+    }
+end
+
+function Runtime:GetBenchmarkReportText()
+    local b = self:GetBenchmarkSnapshot()
+    local caches = b.CacheSizes or {}
+    return table.concat({
+        "--- Benchmark Snapshot (" .. tostring(b.Profile) .. " / " .. tostring(b.PerfState) .. ") ---",
+        ("FPS: %s (Avg %s, Trend %+.1f)"):format(b.Fps and string.format("%.1f", b.Fps) or "--", b.AvgFps and string.format("%.1f", b.AvgFps) or "--", b.FpsTrend or 0),
+        ("Scheduler: Frame %.2f ms | Tasks %d/%d | Avg %.2f ms | Max %.2f ms | OverBudget %d | Skipped %d"):format(
+            b.SchedulerFrameMs, b.ScheduledActive, b.ScheduledTotal, b.AvgTaskMs, b.MaxTaskMs, b.OverBudgetFrames, b.SkippedTasks
+        ),
+        ("Timings: MainIsland %.2f/%.2f ms | UIRefresh %.2f/%.2f ms | EspSync %.2f/%.2f ms | LastScan %d ms"):format(
+            b.MainIslandAvgMs, b.MainIslandMaxMs, b.UiRefreshMs, b.UiRefreshMaxMs, b.EspSyncMs, b.EspSyncMaxMs, b.DiscoveryScanMs
+        ),
+        ("Memory/ESP/Conns: LuaMem %s (%s, Peak %s) | EspActive %d | ManagedConns %d"):format(
+            b.LuaMemMb and string.format("%.1f MB", b.LuaMemMb) or "N/A",
+            tostring(b.MemoryPressure),
+            b.PeakLuaMemMb and string.format("%.1f MB", b.PeakLuaMemMb) or "N/A",
+            b.EspActive,
+            b.ActiveConnections
+        ),
+        ("CacheSizes: Tracked=%d | NormCache=%d | BossClassify=%d"):format(
+            caches.TrackedDiscovery or 0, caches.NormCache or 0, caches.BossClassify or 0
+        ),
+    }, "\n")
 end
 
 function Runtime:GetDebugReport()
@@ -34256,11 +34428,290 @@ function Runtime:GetPerfWarningsText()
     return table.concat(parts, "\n")
 end
 
+function Runtime:GetActiveProfileName()
+    if State and State.LowEndMode == true then
+        return "LOW"
+    end
+    local sel = State and State.PerfProfile or "Auto"
+    if sel == "LOW" or sel == "BALANCED" or sel == "HIGH" then
+        return sel
+    end
+    if self.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false) then
+        return "LOW"
+    end
+    local p = self.Perf.ActiveProfile
+    if p == "LOW" or p == "BALANCED" or p == "HIGH" then
+        return p
+    end
+    return "BALANCED"
+end
+
+function Runtime:GetProfileConfig()
+    return PERF_PROFILES[self:GetActiveProfileName()] or PERF_PROFILES.BALANCED
+end
+
+function Runtime:IsLowEndActive()
+    return self:GetActiveProfileName() == "LOW" or (self.Perf.PerfState ~= "NORMAL" and (not State or State.AutoPerfAdjust ~= false))
+end
+
+function Runtime:GetEffectiveBudgetMs()
+    local prof = self:GetProfileConfig()
+    local userBudget = math.clamp((State and tonumber(State.SchedulerBudgetMs)) or (Compat.IsMobile() and 3.5 or 6.0), 1.0, 20.0)
+    local base = math.min(userBudget, prof.BudgetMs)
+    if prof.Name == "HIGH" and userBudget > prof.BudgetMs then
+        base = userBudget
+    end
+    local autoAdjust = not State or State.AutoPerfAdjust ~= false
+    if autoAdjust then
+        if self.Perf.PerfState == "CRITICAL" then
+            base = math.min(base, LOW_END_PROFILE.CriticalBudgetMs)
+        elseif self.Perf.PerfState == "LOW_PERFORMANCE" then
+            base = math.min(base, 3.0)
+        end
+    end
+    return base
+end
+
+function Runtime:GetActiveOptimizationsSummary()
+    local opts = { self:GetActiveProfileName() }
+    if State and State.LowEndMode == true then
+        table.insert(opts, "Low-End")
+    end
+    if State and State.MobilePerfMode == true then
+        table.insert(opts, "MobilePerf")
+    end
+    local autoAdjust = not State or State.AutoPerfAdjust ~= false
+    if autoAdjust and self.Perf.PerfState == "CRITICAL" then
+        table.insert(opts, "Crit-Suspend")
+        table.insert(opts, "ESP-Off")
+    elseif self:IsLowEndActive() then
+        table.insert(opts, "ESP-2-3Hz")
+        table.insert(opts, "Sync-4s")
+    elseif self:GetActiveProfileName() == "BALANCED" then
+        table.insert(opts, "Sync-2s")
+    elseif self.Perf.Throttled then
+        table.insert(opts, "Throttle-2x")
+    end
+    if State and State.PauseNonEssentialWhenHidden ~= false then
+        table.insert(opts, "HidePause")
+    end
+    if not autoAdjust then
+        table.insert(opts, "AutoOff")
+    end
+    return table.concat(opts, ", ")
+end
+
+function Runtime:_updatePerformanceController(now, instantFps)
+    local p = self.Perf
+    local sched = self.Scheduler
+    local maxSamples = LOW_END_PROFILE.FpsWindowSamples
+    p.FpsSampleIdx = (p.FpsSampleIdx % maxSamples) + 1
+    p.FpsSamples[p.FpsSampleIdx] = instantFps
+    if p.FpsSampleCount < maxSamples then
+        p.FpsSampleCount += 1
+    end
+    local sum = 0
+    for i = 1, p.FpsSampleCount do
+        sum += p.FpsSamples[i]
+    end
+    p.AvgFps = p.FpsSampleCount > 0 and (sum / p.FpsSampleCount) or instantFps
+
+    -- Rolling FPS trend: compare newest 4 samples (~2s) vs overall window
+    if p.FpsSampleCount >= 6 then
+        local recentSum, recentN = 0, math.min(4, p.FpsSampleCount)
+        for k = 0, recentN - 1 do
+            local ri = ((p.FpsSampleIdx - 1 - k) % maxSamples) + 1
+            recentSum += (p.FpsSamples[ri] or instantFps)
+        end
+        p.FpsTrend = (recentSum / recentN) - p.AvgFps
+    else
+        p.FpsTrend = 0
+    end
+
+    -- Multi-signal backlog & lightweight memory sampling (<= every 2.5s)
+    local curBacklog = (sched.OverBudgetFrames or 0) + (sched.TotalSkipped or 0)
+    p.BacklogRate = math.max(curBacklog - (p._lastBacklogTotal or 0), 0)
+    p._lastBacklogTotal = curBacklog
+
+    if (now - (p._lastMemCheckAt or 0)) >= 2.5 then
+        p._lastMemCheckAt = now
+        local okMem, kbVal = pcall(collectgarbage, "count")
+        if okMem and type(kbVal) == "number" then
+            local mb = kbVal / 1024
+            p.LuaMemMb = mb
+            if mb > (p.PeakLuaMemMb or 0) then
+                p.PeakLuaMemMb = mb
+            end
+            p.MemoryPressure = mb >= 300 and "High" or (mb >= 210 and "Moderate" or "Low")
+        end
+    end
+
+    p.Throttled = (p.AvgFps or instantFps) < 22
+    local manualLow = State and State.LowEndMode == true
+    local manualProf = State and State.PerfProfile or "Auto"
+    local autoAdjust = not State or State.AutoPerfAdjust ~= false
+
+    if not autoAdjust or (manualProf ~= "Auto" and not manualLow) then
+        p.LowSince = nil
+        p.BalSince = nil
+        p.CritSince = nil
+        p.RecoverSince = nil
+        p.SuspendedDiscovery = false
+        p.CriticalEspSuspended = false
+        p.RecoveryStage = 0
+        if manualLow or manualProf == "LOW" then
+            p.ActiveProfile = "LOW"
+            p.RecoveryMultiplier = 1.35
+        elseif manualProf == "HIGH" then
+            p.ActiveProfile = "HIGH"
+            p.RecoveryMultiplier = 1.0
+        else
+            p.ActiveProfile = "BALANCED"
+            p.RecoveryMultiplier = 1.0
+        end
+        return
+    end
+
+    -- Wait at least 2s (4 samples) before triggering automated transitions cleanly
+    if p.FpsSampleCount < 4 then
+        return
+    end
+
+    local avg = p.AvgFps
+    local prevState = p.PerfState
+    local lowEndBias = manualLow and 1.35 or 1.0
+    local memMb = p.LuaMemMb or 0
+    local heavyFrame = (sched.LastFrameMs or 0) > (self:GetEffectiveBudgetMs() * 1.15)
+    local backlogHigh = p.BacklogRate >= 3
+
+    -- Profile tier scaling (LOW / BALANCED / HIGH) without GPU/CPU name inspection
+    if manualLow then
+        p.ActiveProfile = "LOW"
+    else
+        local prof = p.ActiveProfile or "BALANCED"
+        if avg < LOW_END_PROFILE.LowThresholdFps or (avg < 32 and p.FpsTrend <= -4 and p.BacklogRate >= 2) or memMb >= 300 then
+            p.BalSince = p.BalSince or now
+            if prof ~= "LOW" and (now - p.BalSince) >= LOW_END_PROFILE.EnterHoldSec then
+                p.ActiveProfile = "LOW"
+                p.BalSince = nil
+            end
+        elseif prof == "LOW" then
+            if avg >= LOW_END_PROFILE.RecoverNormalFps and p.BacklogRate == 0 and memMb < 270 then
+                p.BalSince = p.BalSince or now
+                if (now - p.BalSince) >= LOW_END_PROFILE.RecoverHoldSec then
+                    p.ActiveProfile = "BALANCED"
+                    p.BalSince = nil
+                end
+            else
+                p.BalSince = nil
+            end
+        elseif prof == "HIGH" then
+            if avg < LOW_END_PROFILE.BalancedDownThresholdFps or (heavyFrame and backlogHigh) or memMb >= 240 then
+                p.BalSince = p.BalSince or now
+                if (now - p.BalSince) >= LOW_END_PROFILE.EnterHoldSec then
+                    p.ActiveProfile = "BALANCED"
+                    p.BalSince = nil
+                end
+            else
+                p.BalSince = nil
+            end
+        elseif prof == "BALANCED" then
+            if avg >= LOW_END_PROFILE.RecoverHighFps and p.BacklogRate == 0 and (sched.LastFrameMs or 0) <= 4.0 and memMb < 210 then
+                p.BalSince = p.BalSince or now
+                if (now - p.BalSince) >= LOW_END_PROFILE.RecoverHoldSec then
+                    p.ActiveProfile = "HIGH"
+                    p.BalSince = nil
+                end
+            else
+                p.BalSince = nil
+            end
+        end
+    end
+
+    if prevState ~= "CRITICAL" then
+        if avg < LOW_END_PROFILE.CritThresholdFps then
+            p.CritSince = p.CritSince or now
+            if (now - p.CritSince) >= LOW_END_PROFILE.EnterHoldSec then
+                p.PerfState = "CRITICAL"
+                p.ActiveProfile = "LOW"
+                p.StateChangedAt = now
+                p.CritSince = nil
+                p.LowSince = nil
+                p.RecoverSince = nil
+                p.RecoveryStage = 2
+                p.RecoveryMultiplier = math.max(1.8, lowEndBias)
+                p.SuspendedDiscovery = true
+                p.CriticalEspSuspended = true
+                self:RecordPerfWarning("CriticalFPS", ("CRITICAL performance state (Avg %.1f FPS < 15); ESP disabled & background Discovery paused"):format(avg))
+                if self._onCriticalEnter then
+                    pcall(self._onCriticalEnter)
+                end
+            end
+        else
+            p.CritSince = nil
+        end
+    end
+
+    if p.PerfState == "NORMAL" then
+        if avg < LOW_END_PROFILE.LowThresholdFps or (not manualLow and p.ActiveProfile == "LOW") then
+            p.LowSince = p.LowSince or now
+            if (now - p.LowSince) >= LOW_END_PROFILE.EnterHoldSec then
+                p.PerfState = "LOW_PERFORMANCE"
+                p.StateChangedAt = now
+                p.LowSince = nil
+                p.RecoverSince = nil
+                p.RecoveryStage = 1
+                p.RecoveryMultiplier = math.max(1.3, lowEndBias)
+                p.SuspendedDiscovery = false
+                self:RecordPerfWarning("LowPerfState", ("Entered LOW_PERFORMANCE state (Avg %.1f FPS)"):format(avg))
+            end
+        else
+            p.LowSince = nil
+        end
+    elseif p.PerfState == "CRITICAL" then
+        if avg >= LOW_END_PROFILE.RecoverCritFps then
+            p.RecoverSince = p.RecoverSince or now
+            if (now - p.RecoverSince) >= LOW_END_PROFILE.RecoverHoldSec then
+                p.PerfState = "LOW_PERFORMANCE"
+                p.StateChangedAt = now
+                p.RecoverSince = nil
+                p.RecoveryStage = 1
+                p.RecoveryMultiplier = math.max(1.45, lowEndBias)
+                p.SuspendedDiscovery = false
+                p.CriticalEspSuspended = false
+                self:Debug("PerfCtrl", ("Gradual recovery CRITICAL -> LOW_PERFORMANCE (Avg %.1f FPS)"):format(avg))
+            end
+        else
+            p.RecoverSince = nil
+        end
+    elseif p.PerfState == "LOW_PERFORMANCE" then
+        if avg >= LOW_END_PROFILE.RecoverNormalFps and (manualLow or p.ActiveProfile ~= "LOW") then
+            p.RecoverSince = p.RecoverSince or now
+            if (now - p.RecoverSince) >= LOW_END_PROFILE.RecoverHoldSec then
+                p.PerfState = "NORMAL"
+                p.StateChangedAt = now
+                p.RecoverSince = nil
+                p.RecoveryStage = 0
+                p.RecoveryMultiplier = lowEndBias
+                p.SuspendedDiscovery = false
+                self:Debug("PerfCtrl", ("Gradual recovery LOW_PERFORMANCE -> NORMAL (Avg %.1f FPS)"):format(avg))
+            end
+        else
+            p.RecoverSince = nil
+        end
+    end
+end
+
 function Runtime:GetThrottleFactor()
     if State and State.AdaptiveThrottle == false then
         return 1
     end
-    return self.Perf.Throttled and 2 or 1
+    local autoAdjust = not State or State.AutoPerfAdjust ~= false
+    local mult = autoAdjust and (self.Perf.RecoveryMultiplier or 1.0) or 1.0
+    if self.Perf.Throttled then
+        mult = math.max(mult, 1.8)
+    end
+    return mult
 end
 
 function Runtime:ResetPerfStats()
@@ -34271,14 +34722,38 @@ function Runtime:ResetPerfStats()
     table.clear(self._perfWarnTimes)
     table.clear(self._warnTimes)
     self.Perf.MinFps = self.Perf.Fps
+    self.Perf.AvgFps = self.Perf.Fps
+    table.clear(self.Perf.FpsSamples)
+    self.Perf.FpsSampleIdx = 0
+    self.Perf.FpsSampleCount = 0
     self.Perf.PeakLuaMemMb = self.Perf.LuaMemMb or 0
+    self.Perf.MemoryPressure = "Low"
+    self.Perf.FpsTrend = 0
+    self.Perf.BacklogRate = 0
+    self.Perf._lastBacklogTotal = 0
     self.Perf.Throttled = false
+    self.Perf.PerfState = "NORMAL"
+    local selProf = State and State.PerfProfile or "Auto"
+    self.Perf.ActiveProfile = (State and State.LowEndMode) and "LOW"
+        or ((selProf == "LOW" or selProf == "BALANCED" or selProf == "HIGH") and selProf or "BALANCED")
+    self.Perf.LastUiRefreshMs = 0
+    self.Perf.MaxUiRefreshMs = 0
+    self.Perf.RecoveryStage = 0
+    self.Perf.RecoveryMultiplier = (State and State.LowEndMode) and 1.35 or 1.0
+    self.Perf.SuspendedDiscovery = false
+    self.Perf.CriticalEspSuspended = false
+    self.Perf.LowSince = nil
+    self.Perf.BalSince = nil
+    self.Perf.CritSince = nil
+    self.Perf.RecoverSince = nil
     self.Scheduler.TotalCycles = 0
     self.Scheduler.TotalExecutions = 0
+    self.Scheduler.TotalSkipped = 0
     self.Scheduler.OverBudgetFrames = 0
     self.Scheduler.LastFrameMs = 0
     for _, t in pairs(self.Scheduler.Tasks) do
         t.Runs = 0
+        t.SkippedCount = 0
         t.Errors = 0
         t.ConsecutiveErrors = 0
         t.TotalMs = 0
@@ -34447,21 +34922,35 @@ function Runtime:_pumpScheduler()
         if not self.Perf.MinFps or fps < self.Perf.MinFps then
             self.Perf.MinFps = fps
         end
-        self.Perf.Throttled = fps < 22
-        if self.Perf.Throttled then
-            self:RecordPerfWarning("LowFPS", ("Low FPS (%.0f); scheduler intervals relaxed"):format(fps))
-        end
+        self:_updatePerformanceController(now, fps)
     end
 
-    local budgetMs = math.clamp((State and tonumber(State.SchedulerBudgetMs)) or (Compat.IsMobile() and 3.5 or 6.0), 1.0, 20.0)
+    local prof = self:GetProfileConfig()
+    local budgetMs = self:GetEffectiveBudgetMs()
     local budgetSec = budgetMs / 1000
     local mobilePerf = State and State.MobilePerfMode == true
-    local slowThreshMs = mobilePerf and 8.0 or sched.SlowThresholdMs
-    local maxTasks = mobilePerf and 4 or sched.MaxTasksPerCycle
-    local uiHidden = (State and State.PauseNonEssentialWhenHidden ~= false) and self:IsUiHidden()
+    local autoAdjust = not State or State.AutoPerfAdjust ~= false
+    local isCritical = autoAdjust and self.Perf.PerfState == "CRITICAL"
+    local slowThreshMs = prof.SlowThresholdMs or sched.SlowThresholdMs
+    local maxTasks = isCritical and 2 or prof.MaxTasks
+    local rawHidden = self:IsUiHidden()
+    if self._wasUiHidden and not rawHidden then
+        local mi = sched.Tasks["MainIslandSync"]
+        if mi then
+            mi.Paused = false
+            mi.NextRunAt = now
+        end
+        if self._onUiShown then
+            pcall(self._onUiShown)
+        end
+    end
+    self._wasUiHidden = rawHidden
+    local uiHidden = (State and State.PauseNonEssentialWhenHidden ~= false) and rawHidden
     local throttle = self:GetThrottleFactor()
 
-    local snapshot = {}
+    -- Reuse pre-allocated snapshot array to prevent per-frame table garbage
+    local snapshot = sched._pumpSnapshot
+    table.clear(snapshot)
     for _, id in ipairs(sched.TaskOrder) do
         table.insert(snapshot, id)
     end
@@ -34476,15 +34965,26 @@ function Runtime:_pumpScheduler()
             if taskObj.FeatureId and (not self:IsEnabled(taskObj.FeatureId) or taskObj.FeatureToken ~= self:GetFeatureToken(taskObj.FeatureId)) then
                 self:UnscheduleTask(id, true)
             elseif (not taskObj.InFlight) and now >= taskObj.NextRunAt then
-                if taskObj.PauseWhenHidden and uiHidden then
+                if taskObj.CriticalSuspendable and isCritical then
+                    taskObj.Paused = true
+                    taskObj.PausedReason = "Critical FPS"
+                    taskObj.SkippedCount = (taskObj.SkippedCount or 0) + 1
+                    sched.TotalSkipped += 1
+                    taskObj.NextRunAt = now + 1.0
+                elseif taskObj.PauseWhenHidden and uiHidden then
                     taskObj.Paused = true
                     taskObj.PausedReason = "UI Hidden"
-                    taskObj.NextRunAt = now + 0.5
+                    taskObj.SkippedCount = (taskObj.SkippedCount or 0) + 1
+                    sched.TotalSkipped += 1
+                    taskObj.NextRunAt = now + 0.75
                 else
                     taskObj.Paused = false
                     taskObj.PausedReason = nil
                     if executed >= 1 and ((os.clock() - now) >= budgetSec or executed >= maxTasks) then
                         sched.OverBudgetFrames += 1
+                        taskObj.SkippedCount = (taskObj.SkippedCount or 0) + 1
+                        sched.TotalSkipped += 1
+                        taskObj.NextRunAt = now + 0.015
                         break
                     end
                     executed += 1
@@ -34524,7 +35024,7 @@ function Runtime:_pumpScheduler()
                                 or taskObj.Interval
                             local effWait = math.max(tonumber(baseWait) or 0.25, 0.05)
                             if taskObj.Adaptive then
-                                if mobilePerf then
+                                if mobilePerf or prof.Name ~= "HIGH" then
                                     effWait *= taskObj.MobileMultiplier
                                 end
                                 effWait *= throttle
@@ -34574,6 +35074,7 @@ function Runtime:ScheduleTask(id, opts)
         Interval = math.max(tonumber(opts.Interval) or 0.25, 0.05),
         GetInterval = opts.GetInterval,
         PauseWhenHidden = opts.PauseWhenHidden == true,
+        CriticalSuspendable = opts.CriticalSuspendable == true,
         Adaptive = opts.Adaptive ~= false,
         MobileMultiplier = tonumber(opts.MobileMultiplier) or 1.4,
         Fn = opts.Fn,
@@ -34584,6 +35085,7 @@ function Runtime:ScheduleTask(id, opts)
         PausedReason = nil,
         NextRunAt = (opts.RunImmediately ~= false) and 0 or (os.clock() + math.max(tonumber(opts.InitialDelay) or tonumber(opts.Interval) or 0.25, 0.01)),
         Runs = existing and existing.Runs or 0,
+        SkippedCount = existing and existing.SkippedCount or 0,
         Errors = existing and existing.Errors or 0,
         ConsecutiveErrors = 0,
         TotalMs = existing and existing.TotalMs or 0,
@@ -34670,16 +35172,23 @@ function Runtime:GetSchedulerSnapshot()
         end
     end
 
+    local miTask = sched.Tasks["MainIslandSync"]
     return {
         ActiveCount = activeCount,
         TotalCount = totalCount,
         TotalExecutions = sched.TotalExecutions,
+        TotalSkipped = sched.TotalSkipped,
         OverBudgetFrames = sched.OverBudgetFrames,
         LastFrameMs = sched.LastFrameMs,
         AvgTaskMs = totalCount > 0 and (totalAvgSum / totalCount) or 0,
         MaxTaskMs = maxTaskMs,
         SlowTotal = slowTotal,
-        BudgetMs = math.clamp((State and tonumber(State.SchedulerBudgetMs)) or (Compat.IsMobile() and 3.5 or 6.0), 1.0, 20.0),
+        MainIslandAvgMs = miTask and miTask.AvgMs or 0,
+        MainIslandMaxMs = miTask and miTask.MaxMs or 0,
+        BudgetMs = self:GetEffectiveBudgetMs(),
+        PerfState = self.Perf.PerfState,
+        AvgFps = self.Perf.AvgFps,
+        ActiveOpts = self:GetActiveOptimizationsSummary(),
         Rows = rows,
     }
 end
@@ -34933,6 +35442,9 @@ local PRESERVED_PREF_FLAGS = {
     Settings_UIAdaptive = true,
     Settings_TogglePlatform = true,
     Settings_MobilePerfMode = true,
+    Settings_LowEndMode = true,
+    Settings_PerfProfile = true,
+    Settings_AutoPerfAdjust = true,
     Settings_PauseHidden = true,
     Settings_SchedulerBudget = true,
     Settings_TelemetryInterval = true,
@@ -34978,6 +35490,8 @@ function Runtime:EmergencyStop()
         "EspSync",
         "EspRender",
         "LowGfxRestore",
+        "WalkSpeedWatch",
+        "JumpPowerWatch",
     }) do
         self:ClearBucket(transientBucket)
     end
@@ -35074,6 +35588,9 @@ local State = {
     TelemetryInterval = 1.0,
     AdaptiveThrottle = true,
     MobilePerfMode = Compat.IsMobile(),
+    LowEndMode = false,
+    PerfProfile = "Auto",
+    AutoPerfAdjust = true,
     PauseNonEssentialWhenHidden = true,
     SchedulerBudgetMs = Compat.IsMobile() and 3.5 or 6.0,
     EspMaxDistance = 4000,
@@ -35422,14 +35939,27 @@ local VoxSeasDB = {
     },
 }
 
+local NORM_CACHE = {}
+local NORM_CACHE_COUNT = 0
 function ProgressionDB.NormalizeName(name)
-    local s = string.lower(tostring(name or ""))
+    local raw = tostring(name or "")
+    local cached = NORM_CACHE[raw]
+    if cached ~= nil then
+        return cached
+    end
+    local s = string.lower(raw)
     s = s:gsub("[%p%c]", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
     if #s > 4 and s:sub(-3) == "ves" then
         s = s:sub(1, -4) .. "f"
     elseif #s > 3 and s:sub(-1) == "s" and s:sub(-2) ~= "ss" then
         s = s:sub(1, -2)
     end
+    if NORM_CACHE_COUNT >= 512 then
+        table.clear(NORM_CACHE)
+        NORM_CACHE_COUNT = 0
+    end
+    NORM_CACHE[raw] = s
+    NORM_CACHE_COUNT += 1
     return s
 end
 
@@ -35555,7 +36085,12 @@ function ProgressionDB:GetStageForLevel(level)
     return fallback or self.Islands[1]
 end
 
-function ProgressionDB:EvaluateRuntime(discovery)
+function ProgressionDB:EvaluateRuntime(discovery, forceEval)
+    local curVer = discovery and discovery._dataVersion or -1
+    if not forceEval and self._lastEvalVersion == curVer and curVer > 0 then
+        return
+    end
+    self._lastEvalVersion = curVer
     for _, stage in ipairs(self.Islands) do
         local matchedIsland = nil
         for _, isl in ipairs(discovery.Islands) do
@@ -35601,6 +36136,12 @@ function ProgressionDB:EvaluateRuntime(discovery)
             stage.VerificationStatus = "UNVERIFIED"
         end
     end
+end
+
+function ProgressionDB.ClearNormCache()
+    table.clear(NORM_CACHE)
+    NORM_CACHE_COUNT = 0
+    ProgressionDB._lastEvalVersion = -1
 end
 
 function ProgressionDB:GetSummaryRows()
@@ -35969,6 +36510,15 @@ local Discovery = {
     SessionLootLog = {},
     _lastBossDefeat = nil,
     _lastQuestReadAt = 0,
+    _lastIslandScanAt = 0,
+    _lastIslandRootPos = nil,
+    _lastIslandAttr = nil,
+    _lastEnemyFlushAt = 0,
+    _lastFruitDropFlushAt = 0,
+    _lowEndEnemyQueue = {},
+    _lowEndItemQueue = {},
+    _dataVersion = 0,
+    _catVers = { Enemies = 0, Bosses = 0, Npcs = 0, Fruits = 0, Chests = 0, Drops = 0, Islands = 0 },
     _watchersBound = false,
     _statWatchersBound = false,
     _statRefreshScheduled = false,
@@ -35992,8 +36542,47 @@ local Discovery = {
     _seenHumanoids = setmetatable({}, { __mode = "k" }),
 }
 
+function Discovery:_bumpVersion(category)
+    self._dataVersion = (self._dataVersion or 0) + 1
+    if category and self._catVers and self._catVers[category] ~= nil then
+        self._catVers[category] += 1
+    end
+end
+
 function Discovery:GetLimits()
     local mobilePerf = State and State.MobilePerfMode == true
+    local prof = Runtime:GetProfileConfig()
+    local lowEndPerf = Runtime:IsLowEndActive()
+    local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
+    if lowEndPerf then
+        return {
+            MaxEnemies = isCritical and 45 or 60,
+            MaxBosses = 20,
+            MaxNpcs = 60,
+            MaxQuestActors = 40,
+            MaxUnknown = isCritical and 12 or 20,
+            MaxChests = 50,
+            MaxQuestCrates = 15,
+            MaxDrops = isCritical and 20 or 35,
+            MaxPendingAdds = 120,
+            BatchSize = math.min(State and State.ScanBatchSize or LOW_END_PROFILE.ScanBatchSize, LOW_END_PROFILE.ScanBatchSize),
+            SliceBudgetSec = isCritical and LOW_END_PROFILE.CriticalSliceBudgetSec or LOW_END_PROFILE.ScanSliceBudgetSec,
+        }
+    elseif prof.Name == "BALANCED" and not mobilePerf then
+        return {
+            MaxEnemies = 120,
+            MaxBosses = 30,
+            MaxNpcs = 90,
+            MaxQuestActors = 60,
+            MaxUnknown = 35,
+            MaxChests = 85,
+            MaxQuestCrates = 25,
+            MaxDrops = 75,
+            MaxPendingAdds = 220,
+            BatchSize = math.min(State and State.ScanBatchSize or prof.ScanBatchSize, prof.ScanBatchSize),
+            SliceBudgetSec = prof.ScanSliceBudgetSec,
+        }
+    end
     return {
         MaxEnemies = mobilePerf and 100 or self.MaxTrackedEnemies,
         MaxBosses = self.MaxTrackedBosses,
@@ -36045,15 +36634,27 @@ function Discovery:PruneStaleCache(emitUpdate)
             end
         end
     end
+    local rBefore = removed
     pruneTracked(self.Enemies, function(x) return (x.Model and x.Humanoid and x.Humanoid.Parent and x.Humanoid.Health > 0) and x.Model or nil end, onPrunedHumanoid)
+    if removed > rBefore then self:_bumpVersion("Enemies") end
+    rBefore = removed
     pruneTracked(self.Bosses, function(x) return (x.Model and x.Humanoid and x.Humanoid.Parent and x.Humanoid.Health > 0) and x.Model or nil end, onPrunedHumanoid)
+    if removed > rBefore then self:_bumpVersion("Bosses") end
+    rBefore = removed
     pruneTracked(self.Npcs, function(x) return x.Instance end, function(x) if x.Instance then self._seenNpcs[x.Instance] = nil end end)
     pruneTracked(self.QuestActors, function(x) return x.Instance end, function(x) if x.Instance then self._seenNpcs[x.Instance] = nil end end)
+    if removed > rBefore then self:_bumpVersion("Npcs") end
     pruneTracked(self.UnknownHumanoids, function(x) return x.Instance end, function(x) if x.Instance then self._seenUnknown[x.Instance] = nil end end)
+    rBefore = removed
     pruneTracked(self.Fruits, function(x) return x.Instance end, function(x) if x.Instance then self._seenFruits[x.Instance] = nil end end)
+    if removed > rBefore then self:_bumpVersion("Fruits") end
+    rBefore = removed
     pruneTracked(self.Chests, function(x) return x.Instance end, function(x) if x.Instance then self._seenChests[x.Instance] = nil end end)
+    if removed > rBefore then self:_bumpVersion("Chests") end
     pruneTracked(self.QuestCrates, function(x) return x.Instance end, function(x) if x.Instance then self._seenQuestCrates[x.Instance] = nil end end)
+    rBefore = removed
     pruneTracked(self.Drops, function(x) return x.Instance end, function(x) if x.Instance then self._seenDrops[x.Instance] = nil end end)
+    if removed > rBefore then self:_bumpVersion("Drops") end
 
     -- Clear dangling _seen keys whose instances were unparented outside tracked lists
     for _, tbl in ipairs({ self._seenFruits, self._seenChests, self._seenQuestCrates, self._seenDrops, self._seenNpcs, self._seenUnknown }) do
@@ -36090,8 +36691,13 @@ function Discovery:ClearTemporaryCache()
     self._statRefreshScheduled = false
     self._lastBossDefeat = nil
     self._lastQuestReadAt = 0
+    self._lastIslandScanAt = 0
+    self._lastIslandRootPos = nil
+    self._lastIslandAttr = nil
     table.clear(self._pendingAdds)
     table.clear(self._pendingRemoves)
+    table.clear(self._lowEndEnemyQueue)
+    table.clear(self._lowEndItemQueue)
     self:PruneStaleCache(true)
 end
 
@@ -36101,7 +36707,9 @@ function Discovery:_emitUpdated()
     end
     self._updateScheduled = true
     local emitToken = self._emitToken
-    task.delay(0.35, function()
+    local prof = Runtime:GetProfileConfig()
+    local debounceSec = prof.Name == "LOW" and 1.1 or (prof.Name == "BALANCED" and 0.6 or 0.35)
+    task.delay(debounceSec, function()
         self._updateScheduled = false
         if Runtime.Destroyed or emitToken ~= self._emitToken then
             return
@@ -36167,6 +36775,51 @@ local function isQuestSceneryName(name)
     return false
 end
 
+local CONTEXT_FOLDER_FLAGS = {
+    ignorelist = "inIgnoreList", debris = "inIgnoreList", vfx = "inIgnoreList", fx = "inIgnoreList",
+    npcs = "inNpcFolder", npc = "inNpcFolder", questgivers = "inNpcFolder", shops = "inNpcFolder", vendors = "inNpcFolder", dialogue = "inNpcFolder",
+    enemys = "inEnemyFolder", enemies = "inEnemyFolder", mobs = "inEnemyFolder", mob = "inEnemyFolder", monsters = "inEnemyFolder",
+    playability = "inPlayability",
+    bosses = "inBossFolder", boss = "inBossFolder", raidbosses = "inBossFolder",
+    droppedtools = "inDroppedTools", spawnedfruits = "inDroppedTools", drops = "inDroppedTools", loot = "inDroppedTools",
+    chests = "inChestFolder", treasurechests = "inChestFolder",
+    quest = "inQuestFolder", quests = "inQuestFolder", objectives = "inQuestFolder", missions = "inQuestFolder",
+    map = "inMapFolder", areas = "inMapFolder", islands = "inMapFolder",
+    ambientsounds = "inSoundOrFxFolder", sounds = "inSoundOrFxFolder", audio = "inSoundOrFxFolder", music = "inSoundOrFxFolder", effects = "inSoundOrFxFolder", sfx = "inSoundOrFxFolder",
+}
+
+local function copyCtxWithFlag(parentCtx, flagName)
+    local copy = {
+        inPlayerChar = parentCtx.inPlayerChar,
+        inIgnoreList = parentCtx.inIgnoreList,
+        inNpcFolder = parentCtx.inNpcFolder,
+        inEnemyFolder = parentCtx.inEnemyFolder,
+        inPlayability = parentCtx.inPlayability,
+        inBossFolder = parentCtx.inBossFolder,
+        inDroppedTools = parentCtx.inDroppedTools,
+        inChestFolder = parentCtx.inChestFolder,
+        inQuestFolder = parentCtx.inQuestFolder,
+        inMapFolder = parentCtx.inMapFolder,
+        inSoundOrFxFolder = parentCtx.inSoundOrFxFolder,
+    }
+    copy[flagName] = true
+    return copy
+end
+
+local function deriveChildContext(parentCtx, childInst)
+    local name = childInst.Name
+    local flag = CONTEXT_FOLDER_FLAGS[string.lower(name)]
+    if flag then
+        if not parentCtx[flag] then
+            return copyCtxWithFlag(parentCtx, flag)
+        end
+        return parentCtx
+    elseif not parentCtx.inQuestFolder and isQuestSceneryName(name) then
+        return copyCtxWithFlag(parentCtx, "inQuestFolder")
+    end
+    return parentCtx
+end
+
 local function getWorkspaceContext(inst)
     local ctx = {
         inPlayerChar = false,
@@ -36191,27 +36844,12 @@ local function getWorkspaceContext(inst)
             ctx.inPlayerChar = true
             break
         end
-        local low = string.lower(cur.Name)
-        if low == "ignorelist" or low == "debris" or low == "vfx" or low == "fx" then
-            ctx.inIgnoreList = true
-        elseif low == "npcs" or low == "npc" or low == "questgivers" or low == "shops" or low == "vendors" or low == "dialogue" then
-            ctx.inNpcFolder = true
-        elseif low == "enemys" or low == "enemies" or low == "mobs" or low == "mob" or low == "monsters" then
-            ctx.inEnemyFolder = true
-        elseif low == "playability" then
-            ctx.inPlayability = true
-        elseif low == "bosses" or low == "boss" or low == "raidbosses" then
-            ctx.inBossFolder = true
-        elseif low == "droppedtools" or low == "spawnedfruits" or low == "drops" or low == "loot" then
-            ctx.inDroppedTools = true
-        elseif low == "chests" or low == "treasurechests" then
-            ctx.inChestFolder = true
-        elseif low == "quest" or low == "quests" or low == "objectives" or low == "missions" or isQuestSceneryName(cur.Name) then
+        local name = cur.Name
+        local flag = CONTEXT_FOLDER_FLAGS[string.lower(name)]
+        if flag then
+            ctx[flag] = true
+        elseif isQuestSceneryName(name) then
             ctx.inQuestFolder = true
-        elseif low == "map" or low == "areas" or low == "islands" then
-            ctx.inMapFolder = true
-        elseif low == "ambientsounds" or low == "sounds" or low == "audio" or low == "music" or low == "effects" or low == "sfx" then
-            ctx.inSoundOrFxFolder = true
         end
         cur = cur.Parent
     end
@@ -36355,16 +36993,28 @@ local function isChestCollectible(chest)
     if not chest or not chest.Instance or not chest.Instance.Parent or not chest.BasePart or not chest.BasePart.Parent then
         return false
     end
-    local prompt = chest.Instance:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if prompt then
+    local prompt = chest._cachedPrompt
+    local click = chest._cachedClick
+    local touch = chest._cachedTouch
+    if not ((prompt and prompt.Parent) or (click and click.Parent) or (touch and touch.Parent)) then
+        local now = os.clock()
+        if not chest._lastResolveAt or (now - chest._lastResolveAt) >= 2.0 then
+            chest._lastResolveAt = now
+            prompt = chest.Instance:FindFirstChildWhichIsA("ProximityPrompt", true)
+            click = chest.Instance:FindFirstChildWhichIsA("ClickDetector", true)
+            touch = chest.Instance:FindFirstChildWhichIsA("TouchTransmitter", true)
+            chest._cachedPrompt = prompt
+            chest._cachedClick = click
+            chest._cachedTouch = touch
+        end
+    end
+    if prompt and prompt.Parent then
         return prompt.Enabled ~= false
     end
-    local click = chest.Instance:FindFirstChildWhichIsA("ClickDetector", true)
-    if click then
+    if click and click.Parent then
         return click.MaxActivationDistance > 0
     end
-    local touch = chest.Instance:FindFirstChildWhichIsA("TouchTransmitter", true)
-    if touch then
+    if touch and touch.Parent then
         return true
     end
     return false
@@ -36467,7 +37117,8 @@ function Discovery:_emitBossEvent(eventKind, bossName, model)
     end
 end
 
-function Discovery:UpdateCurrentIsland()
+function Discovery:UpdateCurrentIsland(forceCheck)
+    local now = os.clock()
     local attrLoc = nil
     local attrSource = nil
     for _, attrKey in ipairs({ "CurrentLocation", "Location", "CurrentIsland", "Island", "Area", "Zone" }) do
@@ -36503,9 +37154,25 @@ function Discovery:UpdateCurrentIsland()
     end
     State.AttributeLocation = attrLoc
 
+    local prof = Runtime:GetProfileConfig()
     local root = CharacterUtil.GetRoot()
+    local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
+    local islandInterval = isCritical and 8.0 or prof.IslandDetectSec
+    local minMoveDist = prof.Name == "LOW" and 15 or (prof.Name == "BALANCED" and 10 or 5)
+    local rootPos = root and root.Position or nil
+
+    -- Skip expensive full island distance scans when player hasn't moved materially and interval hasn't elapsed
+    if not forceCheck and (now - (self._lastIslandScanAt or 0)) < islandInterval and attrLoc == self._lastIslandAttr then
+        if (not rootPos and not self._lastIslandRootPos) or (rootPos and self._lastIslandRootPos and (rootPos - self._lastIslandRootPos).Magnitude < minMoveDist) then
+            return State.CurrentIsland
+        end
+    end
+    self._lastIslandScanAt = now
+    self._lastIslandRootPos = rootPos
+    self._lastIslandAttr = attrLoc
+
     local bestName, bestDist = nil, math.huge
-    if root and #self.Islands > 0 then
+    if root and #self.Islands > 0 and not (isCritical and attrLoc ~= nil) then
         for _, isl in ipairs(self.Islands) do
             if isl.Name and not hasWordKeyword(isl.Name, ISLAND_EXCLUDE_KEYWORDS) then
                 local d = (isl.CFrame.Position - root.Position).Magnitude
@@ -37020,6 +37687,7 @@ function Discovery:_attachHumanoidLifecycle(model, hum, isBoss)
         self:PruneList(self.Bosses, function(x) return x.Model == model and nil or x.Model end)
         self._seenHumanoids[model] = nil
         self._humanoidPruners[model] = nil
+        self:_bumpVersion(isBoss and "Bosses" or "Enemies")
         if isBoss and died then
             self._lastBossDefeat = { Name = model.Name, Pos = lastPos, At = os.clock() }
             self:_emitBossEvent("Defeated", model.Name, model)
@@ -37039,6 +37707,15 @@ function Discovery:_attachHumanoidLifecycle(model, hum, isBoss)
 end
 
 function Discovery:ScanWorkspace(includeRemotes, forceRestart)
+    local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
+    if not forceRestart and self.LastScanAt > 0 then
+        return false, "Cached scan valid"
+    end
+    if isCritical and not forceRestart and self.LastScanAt > 0 then
+        Runtime.Perf.SuspendedDiscovery = true
+        return false, "Discovery paused during CRITICAL performance"
+    end
+
     local wasScanning = self.IsScanning or (self.ActiveScanWorkers or 0) > 0
     if wasScanning then
         if not forceRestart then
@@ -37238,43 +37915,45 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
             local t0 = os.clock()
             self.LastScanPhase = phaseName
             local stack = {}
+            local ctxStack = {}
             for i = #rootInstances, 1, -1 do
                 local rootInst = rootInstances[i]
                 if rootInst and rootInst.Parent and not (opts.skipVisited and visitedRoots[rootInst]) then
                     table.insert(stack, rootInst)
+                    table.insert(ctxStack, getWorkspaceContext(rootInst))
                 end
             end
 
-            local function pushChildren(parent)
+            local function pushChildren(parent, parentCtx)
                 local children = parent:GetChildren()
                 for i = #children, 1, -1 do
                     local ch = children[i]
                     if not FAST_IGNORE_CLASSES[ch.ClassName] and not (opts.skipVisited and visitedRoots[ch]) then
                         table.insert(stack, ch)
+                        table.insert(ctxStack, deriveChildContext(parentCtx, ch))
                     end
                 end
             end
 
             while #stack > 0 and not Runtime.Destroyed do
                 local node = table.remove(stack)
+                local ctx = table.remove(ctxStack)
                 if not tickProgress(phaseName, #stack) then
                     return false
                 end
                 if node ~= Workspace.CurrentCamera and node.Name ~= "Terrain" and not FAST_IGNORE_CLASSES[node.ClassName] and not node:IsA("Sound") and not node:IsA("SoundGroup") then
                     local skipNode = (opts.skipVisited and visitedRoots[node])
+                        or ctx.inPlayerChar
+                        or ctx.inSoundOrFxFolder
                         or (node:IsA("Model") and isPlayerCharacter(node))
                         or (node:IsA("Folder") and hasKeyword(node.Name, { "ambientsounds", "vfx", "fx", "particles", "sounds", "audio", "music", "sfx" }))
                     if not skipNode then
                         if node:IsA("Model") then
                             local hum = node:FindFirstChildOfClass("Humanoid")
                             if hum then
-                                local ctx = getWorkspaceContext(node)
-                                if not ctx.inPlayerChar and not ctx.inSoundOrFxFolder then
-                                    inspectHumanoidModel(node, hum, ctx)
-                                end
+                                inspectHumanoidModel(node, hum, ctx)
                                 -- Prune character limbs/accessories automatically
                             elseif opts.pruneQuestModels and (isQuestSceneryName(node.Name) or hasKeyword(node.Name, QUEST_CRATE_KEYWORDS)) then
-                                local ctx = getWorkspaceContext(node)
                                 inspectWorldCandidate(node, ctx, true)
                                 -- Prune quest scenery children (stones, gears, worker tools)
                             elseif opts.prunePropFolders and hasKeyword(node.Name, STATIC_PROP_FOLDERS) and not hasKeyword(node.Name, CHEST_KEYWORDS) and not hasKeyword(node.Name, FRUIT_KEYWORDS) then
@@ -37282,20 +37961,16 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                             else
                                 local directKind = nil
                                 if hasKeyword(node.Name, FRUIT_KEYWORDS) or hasKeyword(node.Name, CHEST_KEYWORDS) or hasKeyword(node.Name, DROP_KEYWORDS) then
-                                    local ctx = getWorkspaceContext(node)
                                     directKind = inspectWorldCandidate(node, ctx, false)
                                 end
                                 if not directKind then
-                                    pushChildren(node)
+                                    pushChildren(node, ctx)
                                 end
                             end
                         elseif node:IsA("Tool") then
-                            local ctx = getWorkspaceContext(node)
-                            if not ctx.inPlayerChar then
-                                inspectWorldCandidate(node, ctx, false)
-                            end
+                            inspectWorldCandidate(node, ctx, false)
                         elseif node:IsA("ProximityPrompt") or node:IsA("ClickDetector") then
-                            recordPromptOrClick(node)
+                            recordPromptOrClick(node, ctx)
                         elseif node:IsA("Folder") then
                             if opts.pruneQuestFolders and (isQuestSceneryName(node.Name) or hasKeyword(node.Name, { "quest", "quests", "objectives", "missions" })) and not hasKeyword(node.Name, { "questgiver", "questgivers", "npc", "npcs" }) then
                                 unknownObjects += 1
@@ -37303,7 +37978,7 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                             elseif opts.prunePropFolders and hasKeyword(node.Name, STATIC_PROP_FOLDERS) then
                                 unknownObjects += 1
                             else
-                                pushChildren(node)
+                                pushChildren(node, ctx)
                             end
                         elseif node:IsA("BasePart") then
                             local children = node:GetChildren()
@@ -37318,20 +37993,17 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
                                 or hasKeyword(node.Name, CHEST_KEYWORDS)
                                 or hasKeyword(node.Name, DROP_KEYWORDS)
                             if hasRelevantChild or nameRelevant or opts.inspectAllParts then
-                                local ctx = getWorkspaceContext(node)
-                                if not ctx.inPlayerChar and not ctx.inSoundOrFxFolder then
-                                    local matched = inspectWorldCandidate(node, ctx, not opts.pruneQuestModels)
-                                    if not matched then
-                                        for _, ch in ipairs(children) do
-                                            if ch:IsA("ProximityPrompt") or ch:IsA("ClickDetector") then
-                                                recordPromptOrClick(ch, ctx)
-                                            end
+                                local matched = inspectWorldCandidate(node, ctx, not opts.pruneQuestModels)
+                                if not matched then
+                                    for _, ch in ipairs(children) do
+                                        if ch:IsA("ProximityPrompt") or ch:IsA("ClickDetector") then
+                                            recordPromptOrClick(ch, ctx)
                                         end
                                     end
                                 end
                             end
                         else
-                            pushChildren(node)
+                            pushChildren(node, ctx)
                         end
                     end
                 end
@@ -37471,9 +38143,10 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
             return false
         end
 
-        -- PHASE 5: ReplicatedStorage Remotes
+        -- PHASE 5: ReplicatedStorage Remotes (skip redundant full RS walk on non-manual Low-End rescans when cached)
         local nextRemotes = self.Remotes
-        if includeRemotes and not (includeRemotes == "cached" and #self.Remotes > 0) then
+        local skipRemotesForLowEnd = (Runtime:IsLowEndActive() and not forceRestart and #self.Remotes > 0)
+        if includeRemotes and not skipRemotesForLowEnd and not (includeRemotes == "cached" and #self.Remotes > 0) then
             local remStart = os.clock()
             self.LastScanPhase = "Remotes"
             nextRemotes = {}
@@ -37656,6 +38329,12 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self.UnknownObjectsCount = unknownObjects
         self.PhaseDurationsMs = phaseDurations
         self.LastScanObjectsProcessed = processedObjects
+        self._dataVersion = (self._dataVersion or 0) + 1
+        if self._catVers then
+            for k in pairs(self._catVers) do
+                self._catVers[k] += 1
+            end
+        end
 
         local slowName, slowMs = "None", -1
         for pName, pMs in pairs(phaseDurations) do
@@ -37736,18 +38415,183 @@ function Discovery:PruneList(entries, getInst)
     end
 end
 
+function Discovery:GetMaxEntries()
+    return self:GetLimits()
+end
+
+function Discovery:_processWatchedHumanoid(model, hum)
+    if Runtime.Destroyed or not model or not model.Parent or not hum or not hum.Parent then
+        return
+    end
+    local ctx = getWorkspaceContext(model)
+    local kind, root = self:_classifyHumanoid(model, hum, ctx)
+    if not kind or not root then
+        return
+    end
+    local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
+    if isCritical and kind == "Unknown" then
+        return
+    end
+    local curLimits = self:GetLimits()
+    local function pushPendingAdd(entry)
+        if self.IsScanning and #self._pendingAdds < (curLimits.MaxPendingAdds or self.MaxPendingAdds or 400) then
+            table.insert(self._pendingAdds, entry)
+        end
+    end
+    if kind == "QuestActor" and not self._seenNpcs[model] and #self.QuestActors < curLimits.MaxQuestActors then
+        self._seenNpcs[model] = true
+        local entry = { Name = model.Name, Instance = model, Position = root.Position, Kind = "QuestActor" }
+        table.insert(self.QuestActors, entry)
+        pushPendingAdd(entry)
+        self:_bumpVersion("Npcs")
+        self:_emitUpdated()
+    elseif kind == "Npc" and not self._seenNpcs[model] and #self.Npcs < curLimits.MaxNpcs then
+        self._seenNpcs[model] = true
+        local entry = { Name = model.Name, Instance = model, Position = root.Position, Kind = "Npc" }
+        table.insert(self.Npcs, entry)
+        pushPendingAdd(entry)
+        self:_bumpVersion("Npcs")
+        self:_emitUpdated()
+    elseif kind == "Boss" and not self._seenHumanoids[model] and #self.Bosses < curLimits.MaxBosses then
+        local entry = { Name = model.Name, Model = model, Humanoid = hum, Root = root, Kind = "Boss" }
+        table.insert(self.Bosses, entry)
+        self:_attachHumanoidLifecycle(model, hum, true)
+        pushPendingAdd(entry)
+        self:_bumpVersion("Bosses")
+        self:_emitBossEvent("Spawned", model.Name, model)
+        self:_emitUpdated()
+    elseif kind == "Enemy" and hum.Health > 0 and not self._seenHumanoids[model] and #self.Enemies < curLimits.MaxEnemies then
+        local entry = { Name = model.Name, Model = model, Humanoid = hum, Root = root, Kind = "Enemy" }
+        table.insert(self.Enemies, entry)
+        self:_attachHumanoidLifecycle(model, hum, false)
+        pushPendingAdd(entry)
+        self:_bumpVersion("Enemies")
+        self:_emitUpdated()
+    elseif kind == "Unknown" and not self._seenUnknown[model] and #self.UnknownHumanoids < curLimits.MaxUnknown then
+        self._seenUnknown[model] = true
+        table.insert(self.UnknownHumanoids, { Name = model.Name, Instance = model, MaxHealth = math.floor(tonumber(hum.MaxHealth) or 0) })
+    end
+end
+
+function Discovery:FlushLowEndQueue(forceFlush)
+    if Runtime.Destroyed then
+        return
+    end
+    local now = os.clock()
+    local prof = Runtime:GetProfileConfig()
+    local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
+    local enemyCooldown = prof.EnemyFlushSec or 0
+    local enemyReady = forceFlush or #self.Enemies == 0 or (now - (self._lastEnemyFlushAt or 0)) >= enemyCooldown
+    if enemyReady and #self._lowEndEnemyQueue > 0 then
+        self._lastEnemyFlushAt = now
+        local budget = isCritical and 4 or (prof.Name == "LOW" and 12 or 20)
+        for _ = 1, math.min(budget, #self._lowEndEnemyQueue) do
+            local item = table.remove(self._lowEndEnemyQueue, 1)
+            if item and item.Model and item.Model.Parent and item.Humanoid and item.Humanoid.Parent then
+                self:_processWatchedHumanoid(item.Model, item.Humanoid)
+            end
+        end
+    end
+
+    if isCritical then
+        if #self._lowEndItemQueue > 25 then
+            table.clear(self._lowEndItemQueue)
+        end
+        return
+    end
+
+    local itemCooldown = prof.FruitDropFlushSec or 0
+    local itemReady = forceFlush or (now - (self._lastFruitDropFlushAt or 0)) >= itemCooldown
+    if itemReady and #self._lowEndItemQueue > 0 then
+        self._lastFruitDropFlushAt = now
+        for _ = 1, math.min(12, #self._lowEndItemQueue) do
+            local q = table.remove(self._lowEndItemQueue, 1)
+            local inst = q and q.Inst
+            if inst and inst.Parent then
+                self:_processWatchedItem(inst, q.OnFruit)
+            end
+        end
+    end
+end
+
+function Discovery:_processWatchedItem(inst, onFruitAdded)
+    if Runtime.Destroyed or not inst or not inst.Parent then
+        return
+    end
+    local limits = self:GetLimits()
+    local ctx = getWorkspaceContext(inst)
+    if ctx.inPlayerChar or ctx.inSoundOrFxFolder then
+        return
+    end
+    local function pushPendingAdd(entry)
+        if self.IsScanning and #self._pendingAdds < (limits.MaxPendingAdds or self.MaxPendingAdds or 400) then
+            table.insert(self._pendingAdds, entry)
+        end
+    end
+
+    local fruitTarget = resolveFruitTarget(inst, ctx)
+    if fruitTarget and not self._seenFruits[fruitTarget] then
+        self._seenFruits[fruitTarget] = true
+        local entry = { Name = fruitTarget.Name, Instance = fruitTarget, Kind = "Fruit" }
+        table.insert(self.Fruits, entry)
+        pushPendingAdd(entry)
+        self:_bumpVersion("Fruits")
+        if onFruitAdded then
+            pcall(onFruitAdded, fruitTarget)
+        end
+        self:_emitUpdated()
+        return
+    end
+
+    local chestTarget, chestKind = resolveChestTarget(inst, ctx)
+    if chestTarget and chestKind == "Chest" and not self._seenChests[chestTarget] and #self.Chests < limits.MaxChests then
+        local base = findPrimaryBasePart(chestTarget)
+        if base then
+            self._seenChests[chestTarget] = true
+            local entry = { Name = chestTarget.Name, Instance = chestTarget, BasePart = base, Kind = "Chest" }
+            table.insert(self.Chests, entry)
+            pushPendingAdd(entry)
+            self:_bumpVersion("Chests")
+            self:_emitUpdated()
+        end
+        return
+    elseif chestTarget and chestKind == "QuestCrate" and not self._seenQuestCrates[chestTarget] and #self.QuestCrates < limits.MaxQuestCrates then
+        self._seenQuestCrates[chestTarget] = true
+        local entry = { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" }
+        table.insert(self.QuestCrates, entry)
+        pushPendingAdd(entry)
+        self:_emitUpdated()
+        return
+    end
+
+    if #self.Drops >= limits.MaxDrops then
+        return
+    end
+    local dropTarget = resolveDropTarget(inst, ctx, true)
+    if dropTarget and not self._seenDrops[dropTarget] then
+        local base = findPrimaryBasePart(dropTarget)
+        if base then
+            self._seenDrops[dropTarget] = true
+            local entry = { Name = dropTarget.Name, Instance = dropTarget, BasePart = base, Kind = "Drop" }
+            table.insert(self.Drops, entry)
+            if self._lastBossDefeat and (os.clock() - self._lastBossDefeat.At) <= 12 and self._lastBossDefeat.Pos then
+                if (base.Position - self._lastBossDefeat.Pos).Magnitude <= 90 then
+                    self:RecordLoot("Boss (" .. self._lastBossDefeat.Name .. ")", dropTarget.Name)
+                end
+            end
+            pushPendingAdd(entry)
+            self:_bumpVersion("Drops")
+            self:_emitUpdated()
+        end
+    end
+end
+
 function Discovery:EnsureWatched(onFruitAdded)
     if self._watchersBound then
         return
     end
     self._watchersBound = true
     self:BindStatWatchers()
-
-    local function pushPendingAdd(entry, limits)
-        if self.IsScanning and #self._pendingAdds < (limits and limits.MaxPendingAdds or self.MaxPendingAdds or 400) then
-            table.insert(self._pendingAdds, entry)
-        end
-    end
 
     local addConn = Workspace.DescendantAdded:Connect(function(inst)
         if Runtime.Destroyed or FAST_IGNORE_CLASSES[inst.ClassName] then
@@ -37758,58 +38602,35 @@ function Discovery:EnsureWatched(onFruitAdded)
             return
         end
 
-        local limits = self:GetLimits()
+        local prof = Runtime:GetProfileConfig()
+        local queueEnemy = (prof.EnemyFlushSec or 0) > 0
+        local queueItem = (prof.FruitDropFlushSec or 0) > 0
+        local isCritical = Runtime.Perf.PerfState == "CRITICAL" and (not State or State.AutoPerfAdjust ~= false)
 
         if inst:IsA("Humanoid") then
             local model = inst.Parent
-            local function classifyAndTrackHumanoid(targetModel, targetHum)
-                if Runtime.Destroyed or not targetModel or not targetModel.Parent or not targetHum or not targetHum.Parent then
-                    return
-                end
-                local ctx = getWorkspaceContext(targetModel)
-                local kind, root = self:_classifyHumanoid(targetModel, targetHum, ctx)
-                if not kind or not root then
-                    return
-                end
-                local curLimits = self:GetLimits()
-                if kind == "QuestActor" and not self._seenNpcs[targetModel] and #self.QuestActors < curLimits.MaxQuestActors then
-                    self._seenNpcs[targetModel] = true
-                    local entry = { Name = targetModel.Name, Instance = targetModel, Position = root.Position, Kind = "QuestActor" }
-                    table.insert(self.QuestActors, entry)
-                    pushPendingAdd(entry, curLimits)
-                    self:_emitUpdated()
-                elseif kind == "Npc" and not self._seenNpcs[targetModel] and #self.Npcs < curLimits.MaxNpcs then
-                    self._seenNpcs[targetModel] = true
-                    local entry = { Name = targetModel.Name, Instance = targetModel, Position = root.Position, Kind = "Npc" }
-                    table.insert(self.Npcs, entry)
-                    pushPendingAdd(entry, curLimits)
-                    self:_emitUpdated()
-                elseif kind == "Boss" and not self._seenHumanoids[targetModel] and #self.Bosses < curLimits.MaxBosses then
-                    local entry = { Name = targetModel.Name, Model = targetModel, Humanoid = targetHum, Root = root, Kind = "Boss" }
-                    table.insert(self.Bosses, entry)
-                    self:_attachHumanoidLifecycle(targetModel, targetHum, true)
-                    pushPendingAdd(entry, curLimits)
-                    self:_emitBossEvent("Spawned", targetModel.Name, targetModel)
-                    self:_emitUpdated()
-                elseif kind == "Enemy" and targetHum.Health > 0 and not self._seenHumanoids[targetModel] and #self.Enemies < curLimits.MaxEnemies then
-                    local entry = { Name = targetModel.Name, Model = targetModel, Humanoid = targetHum, Root = root, Kind = "Enemy" }
-                    table.insert(self.Enemies, entry)
-                    self:_attachHumanoidLifecycle(targetModel, targetHum, false)
-                    pushPendingAdd(entry, curLimits)
-                    self:_emitUpdated()
-                elseif kind == "Unknown" and not self._seenUnknown[targetModel] and #self.UnknownHumanoids < curLimits.MaxUnknown then
-                    self._seenUnknown[targetModel] = true
-                    table.insert(self.UnknownHumanoids, { Name = targetModel.Name, Instance = targetModel, MaxHealth = math.floor(tonumber(targetHum.MaxHealth) or 0) })
+            local function handleHum()
+                if queueEnemy and not self._seenHumanoids[model] then
+                    if #self._lowEndEnemyQueue < 40 then
+                        table.insert(self._lowEndEnemyQueue, { Model = model, Humanoid = inst })
+                    end
+                    if #self.Enemies == 0 or (os.clock() - (self._lastEnemyFlushAt or 0)) >= prof.EnemyFlushSec then
+                        self:FlushLowEndQueue(false)
+                    end
+                else
+                    self:_processWatchedHumanoid(model, inst)
                 end
             end
-
             if model and not model:FindFirstChild("HumanoidRootPart") then
-                task.delay(0.08, function()
-                    classifyAndTrackHumanoid(model, inst)
-                end)
+                task.delay(0.08, handleHum)
             else
-                classifyAndTrackHumanoid(model, inst)
+                handleHum()
             end
+            return
+        end
+
+        if isCritical then
+            -- Suspend nonessential world item indexing during CRITICAL FPS
             return
         end
 
@@ -37831,63 +38652,16 @@ function Discovery:EnsureWatched(onFruitAdded)
             end
         end
 
-        local ctx = getWorkspaceContext(inst)
-        if ctx.inPlayerChar or ctx.inSoundOrFxFolder then
-            return
-        end
-
-        local fruitTarget = resolveFruitTarget(inst, ctx)
-        if fruitTarget and not self._seenFruits[fruitTarget] then
-            self._seenFruits[fruitTarget] = true
-            local entry = { Name = fruitTarget.Name, Instance = fruitTarget, Kind = "Fruit" }
-            table.insert(self.Fruits, entry)
-            pushPendingAdd(entry, limits)
-            if onFruitAdded then
-                pcall(onFruitAdded, fruitTarget)
+        if queueItem then
+            if #self._lowEndItemQueue < 30 then
+                table.insert(self._lowEndItemQueue, { Inst = inst, OnFruit = onFruitAdded })
             end
-            self:_emitUpdated()
-            return
-        end
-
-        local chestTarget, chestKind = resolveChestTarget(inst, ctx)
-        if chestTarget and chestKind == "Chest" and not self._seenChests[chestTarget] and #self.Chests < limits.MaxChests then
-            local base = findPrimaryBasePart(chestTarget)
-            if base then
-                self._seenChests[chestTarget] = true
-                local entry = { Name = chestTarget.Name, Instance = chestTarget, BasePart = base, Kind = "Chest" }
-                table.insert(self.Chests, entry)
-                pushPendingAdd(entry, limits)
-                self:_emitUpdated()
+            if (os.clock() - (self._lastFruitDropFlushAt or 0)) >= prof.FruitDropFlushSec then
+                self:FlushLowEndQueue(false)
             end
             return
-        elseif chestTarget and chestKind == "QuestCrate" and not self._seenQuestCrates[chestTarget] and #self.QuestCrates < limits.MaxQuestCrates then
-            self._seenQuestCrates[chestTarget] = true
-            local entry = { Name = chestTarget.Name, Instance = chestTarget, Kind = "QuestCrate" }
-            table.insert(self.QuestCrates, entry)
-            pushPendingAdd(entry, limits)
-            self:_emitUpdated()
-            return
         end
-
-        if #self.Drops >= limits.MaxDrops then
-            return
-        end
-        local dropTarget = resolveDropTarget(inst, ctx, true)
-        if dropTarget and not self._seenDrops[dropTarget] then
-            local base = findPrimaryBasePart(dropTarget)
-            if base then
-                self._seenDrops[dropTarget] = true
-                local entry = { Name = dropTarget.Name, Instance = dropTarget, BasePart = base, Kind = "Drop" }
-                table.insert(self.Drops, entry)
-                if self._lastBossDefeat and (os.clock() - self._lastBossDefeat.At) <= 12 and self._lastBossDefeat.Pos then
-                    if (base.Position - self._lastBossDefeat.Pos).Magnitude <= 90 then
-                        self:RecordLoot("Boss (" .. self._lastBossDefeat.Name .. ")", dropTarget.Name)
-                    end
-                end
-                pushPendingAdd(entry, limits)
-                self:_emitUpdated()
-            end
-        end
+        self:_processWatchedItem(inst, onFruitAdded)
     end)
     Runtime:TrackConnection("DiscoveryWatchers", addConn)
 
@@ -37901,10 +38675,12 @@ function Discovery:EnsureWatched(onFruitAdded)
         if self._seenFruits[inst] then
             self._seenFruits[inst] = nil
             self:PruneList(self.Fruits, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:_bumpVersion("Fruits")
             self:_emitUpdated()
         elseif self._seenChests[inst] then
             self._seenChests[inst] = nil
             self:PruneList(self.Chests, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:_bumpVersion("Chests")
             self:_emitUpdated()
         elseif self._seenQuestCrates[inst] then
             self._seenQuestCrates[inst] = nil
@@ -37913,11 +38689,13 @@ function Discovery:EnsureWatched(onFruitAdded)
         elseif self._seenDrops[inst] then
             self._seenDrops[inst] = nil
             self:PruneList(self.Drops, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:_bumpVersion("Drops")
             self:_emitUpdated()
         elseif self._seenNpcs[inst] then
             self._seenNpcs[inst] = nil
             self:PruneList(self.Npcs, function(x) return x.Instance == inst and nil or x.Instance end)
             self:PruneList(self.QuestActors, function(x) return x.Instance == inst and nil or x.Instance end)
+            self:_bumpVersion("Npcs")
             self:_emitUpdated()
         elseif self._seenUnknown[inst] then
             self._seenUnknown[inst] = nil
@@ -37931,6 +38709,8 @@ function Discovery:EnsureWatched(onFruitAdded)
             else
                 self:PruneList(self.Enemies, function(x) return x.Model == inst and nil or x.Model end)
                 self:PruneList(self.Bosses, function(x) return x.Model == inst and nil or x.Model end)
+                self:_bumpVersion("Enemies")
+                self:_bumpVersion("Bosses")
                 self:_emitUpdated()
             end
         elseif inst:IsA("Humanoid") and inst.Parent and self._seenHumanoids[inst.Parent] then
@@ -38122,6 +38902,8 @@ local EspEngine = {
     _lastRenderAt = 0,
     _lastDistCalcAt = 0,
     _lastBillboardAt = 0,
+    _lastSyncMs = 0,
+    _maxSyncMs = 0,
 }
 
 function EspEngine:GetActiveCount()
@@ -38129,14 +38911,23 @@ function EspEngine:GetActiveCount()
 end
 
 function EspEngine:GetMaxEntries()
-    if State and State.MobilePerfMode then
-        return 30
+    local prof = Runtime:GetProfileConfig()
+    if prof.Name == "LOW" then
+        return prof.EspMaxEntries
+    elseif State and State.MobilePerfMode then
+        return math.min(prof.EspMaxEntries, 30)
+    elseif prof.Name == "BALANCED" then
+        return prof.EspMaxEntries
     end
     return Compat.IsMobile() and 50 or 100
 end
 
 function EspEngine:GetEffectiveRange()
     local cfgDist = (State and tonumber(State.EspMaxDistance)) or 4000
+    local prof = Runtime:GetProfileConfig()
+    if prof.Name ~= "HIGH" then
+        cfgDist = math.min(cfgDist, prof.EspMaxDistance)
+    end
     if State and State.MobilePerfMode then
         return math.min(cfgDist, 2500)
     end
@@ -38172,6 +38963,7 @@ local function destroyVisual(entry)
     entry._lastX = nil
     entry._lastY = nil
     entry._lastInRange = nil
+    entry._lastBbEnabled = nil
 end
 
 function EspEngine:ClearCategory(category)
@@ -38287,6 +39079,7 @@ function EspEngine:_syncTargets()
     if Runtime.Destroyed then
         return
     end
+    local tSync0 = os.clock()
     local maxEntries = self:GetMaxEntries()
     self.MaxEntries = maxEntries
     local effRange = self:GetEffectiveRange()
@@ -38294,24 +39087,26 @@ function EspEngine:_syncTargets()
     local cam = Workspace.CurrentCamera
     local originPos = root and root.Position or (cam and cam.CFrame.Position)
 
+    local desired = {}
     local function syncList(cat, list, getInst)
         if not self.Categories[cat].Enabled then
             return
         end
         local activeSet = {}
-        local candidates = {}
         for _, item in ipairs(list) do
             local inst = getInst(item)
             if inst and inst.Parent then
-                activeSet[inst] = true
                 local d = 0
                 if originPos then
-                    local part = item.BasePart or item.Root or findPrimaryBasePart(inst)
+                    local existingEntry = self._entries[inst]
+                    local part = (existingEntry and existingEntry.AnchorPart and existingEntry.AnchorPart.Parent and existingEntry.AnchorPart)
+                        or item.BasePart or item.Root or findPrimaryBasePart(inst)
                     local pos = part and part.Position or CharacterUtil.GetInstancePosition(inst)
                     d = pos and (pos - originPos).Magnitude or effRange
                 end
-                if not originPos or d <= effRange or self._entries[inst] ~= nil then
-                    table.insert(candidates, { inst = inst, name = item.Name, dist = d })
+                if not originPos or d <= effRange then
+                    activeSet[inst] = true
+                    table.insert(desired, { inst = inst, cat = cat, name = item.Name, dist = d })
                 end
             end
         end
@@ -38323,25 +39118,39 @@ function EspEngine:_syncTargets()
                 self._activeCount = math.max(self._activeCount - 1, 0)
             end
         end
-
-        if #candidates > 1 and originPos then
-            table.sort(candidates, function(a, b)
-                return a.dist < b.dist
-            end)
-        end
-
-        for _, cand in ipairs(candidates) do
-            if self._activeCount >= maxEntries then
-                break
-            end
-            self:_ensureVisual(cand.inst, cat, cand.name)
-        end
     end
 
     syncList("Fruits", Discovery.Fruits, function(x) return x.Instance end)
     syncList("Chests", Discovery.Chests, function(x) return x.Instance end)
     syncList("Drops", Discovery.Drops, function(x) return x.Instance end)
     syncList("Bosses", Discovery.Bosses, function(x) return x.Model end)
+
+    if #desired > 1 and originPos then
+        table.sort(desired, function(a, b)
+            return a.dist < b.dist
+        end)
+    end
+
+    local keepSet = {}
+    local limitCount = math.min(#desired, maxEntries)
+    for i = 1, limitCount do
+        keepSet[desired[i].inst] = true
+    end
+    for inst, entry in pairs(self._entries) do
+        if not keepSet[inst] then
+            destroyVisual(entry)
+            self._entries[inst] = nil
+            self._activeCount = math.max(self._activeCount - 1, 0)
+        end
+    end
+
+    for i = 1, limitCount do
+        local cand = desired[i]
+        if self._activeCount >= maxEntries then
+            break
+        end
+        self:_ensureVisual(cand.inst, cand.cat, cand.name)
+    end
 
     local anyDraw = false
     for _, entry in pairs(self._entries) do
@@ -38351,6 +39160,11 @@ function EspEngine:_syncTargets()
         end
     end
     self._hasDrawingEntries = anyDraw
+    local syncMs = (os.clock() - tSync0) * 1000
+    self._lastSyncMs = syncMs
+    if syncMs > (self._maxSyncMs or 0) then
+        self._maxSyncMs = syncMs
+    end
 end
 
 function EspEngine:SetCategoryEnabled(category, enabled)
@@ -38396,8 +39210,12 @@ function EspEngine:_startLoop()
     Runtime:ScheduleTask("EspSync", {
         Priority = Runtime.Priority.NORMAL,
         Interval = 0.75,
-        MobileMultiplier = 1.65,
+        GetInterval = function()
+            return Runtime:GetProfileConfig().EspSyncSec
+        end,
+        MobileMultiplier = 1.4,
         PauseWhenHidden = false,
+        CriticalSuspendable = true,
         RunImmediately = false,
         Fn = function()
             if self._running and not Runtime.Destroyed then
@@ -38411,20 +39229,36 @@ function EspEngine:_startLoop()
             return
         end
 
+        local autoAdjust = not State or State.AutoPerfAdjust ~= false
+        if autoAdjust and Runtime.Perf.PerfState == "CRITICAL" then
+            return
+        end
+
         local now = os.clock()
         local mobilePerf = State and State.MobilePerfMode == true
+        local prof = Runtime:GetProfileConfig()
         if not self._hasDrawingEntries then
-            local bbInterval = mobilePerf and 0.35 or 0.20
+            local bbInterval = prof.EspBillboardIntervalSec
+            if mobilePerf then
+                bbInterval = math.max(bbInterval, 0.35)
+            end
             if (now - self._lastBillboardAt) < bbInterval then
                 return
             end
             self._lastBillboardAt = now
-        elseif mobilePerf or Runtime.Perf.Throttled then
-            local minStep = Runtime.Perf.Throttled and 0.05 or 0.033
-            if (now - self._lastRenderAt) < minStep then
-                return
+        else
+            local minStep = prof.EspDrawingIntervalSec or 0
+            if Runtime.Perf.Throttled then
+                minStep = math.max(minStep, 0.05)
+            elseif mobilePerf then
+                minStep = math.max(minStep, 0.033)
             end
-            self._lastRenderAt = now
+            if minStep > 0 then
+                if (now - self._lastRenderAt) < minStep then
+                    return
+                end
+                self._lastRenderAt = now
+            end
         end
 
         local cam = Workspace.CurrentCamera
@@ -38434,7 +39268,7 @@ function EspEngine:_startLoop()
             return
         end
 
-        local distInterval = mobilePerf and 0.30 or 0.15
+        local distInterval = prof.Name == "LOW" and 0.50 or (prof.Name == "BALANCED" and 0.25 or (mobilePerf and 0.30 or 0.15))
         local recalcDist = (now - self._lastDistCalcAt) >= distInterval or not self._hasDrawingEntries
         if recalcDist then
             self._lastDistCalcAt = now
@@ -38508,7 +39342,8 @@ function EspEngine:_startLoop()
                             entry.DrawingText.Visible = false
                         end
                     elseif entry.Billboard then
-                        if entry.Billboard.Enabled ~= inRange then
+                        if entry._lastBbEnabled ~= inRange then
+                            entry._lastBbEnabled = inRange
                             entry.Billboard.Enabled = inRange
                         end
                         if inRange and entry.BillboardLabel and entry._cachedText and entry._lastAppliedText ~= entry._cachedText then
@@ -38820,6 +39655,38 @@ local ALLOWED_TRANSITIONS = {
     ERROR_RECOVERY           = { CHECKING_PLAYER_LEVEL = true, IDENTIFYING_ISLAND = true, FINDING_TARGET_MOB = true, LEVEL_UP_DETECTED = true, STOPPED = true },
 }
 
+local _lastOffsetVec, _lastOffsetCf = nil, nil
+local _lastSafeY, _lastSafeZ, _lastSafeCf = nil, nil, nil
+local function getApproachOffsetCFrame(safeMode, minSafeY, safeZ)
+    local base = State.ApproachOffset
+    if safeMode then
+        local sy = math.max(base.Y, minSafeY or 9)
+        local sz = safeZ or 4
+        if _lastSafeY ~= sy or _lastSafeZ ~= sz or not _lastSafeCf then
+            _lastSafeY = sy
+            _lastSafeZ = sz
+            _lastSafeCf = CFrame.new(0, sy, sz)
+        end
+        return _lastSafeCf
+    end
+    if _lastOffsetVec ~= base or not _lastOffsetCf then
+        _lastOffsetVec = base
+        _lastOffsetCf = CFrame.new(base)
+    end
+    return _lastOffsetCf
+end
+
+local function faceTargetIfNeeded(root, lookPos)
+    local delta = lookPos - root.Position
+    local mag = delta.Magnitude
+    if mag < 0.05 then
+        return
+    end
+    if root.CFrame.LookVector:Dot(delta / mag) < 0.996 then
+        root.CFrame = CFrame.lookAt(root.Position, lookPos)
+    end
+end
+
 local AutoLevelEngine = {
     State = AUTO_LEVEL_STATES.STOPPED,
     Reason = "Disabled",
@@ -39079,8 +39946,7 @@ function AutoLevelEngine:_step(myToken)
             return
         end
 
-        local offset = State.AutoLevelSafeMode and Vector3.new(0, math.max(State.ApproachOffset.Y, 9), 4) or State.ApproachOffset
-        local targetCf = mob.Root.CFrame * CFrame.new(offset)
+        local targetCf = mob.Root.CFrame * getApproachOffsetCFrame(State.AutoLevelSafeMode, 9, 4)
         local moveState = Movement:DriveTween("AutoLevel", targetCf, State.TweenSpeed, { ArrivalDist = 7 })
         if moveState == "Arrived" then
             self:Transition(AUTO_LEVEL_STATES.FARMING, "In position (Combat/EXP unverified)", "PARTIALLY VERIFIED (Positioning)")
@@ -39107,12 +39973,11 @@ function AutoLevelEngine:_step(myToken)
             return
         end
 
-        local offset = State.AutoLevelSafeMode and Vector3.new(0, math.max(State.ApproachOffset.Y, 9), 4) or State.ApproachOffset
-        local desiredPos = (mob.Root.CFrame * CFrame.new(offset)).Position
+        local desiredPos = (mob.Root.CFrame * getApproachOffsetCFrame(State.AutoLevelSafeMode, 9, 4)).Position
         if (root.Position - desiredPos).Magnitude > 14 then
             self:Transition(AUTO_LEVEL_STATES.TRAVELING_TO_TARGET, "Mob moved — closing distance")
         else
-            root.CFrame = CFrame.lookAt(root.Position, mob.Root.Position)
+            faceTargetIfNeeded(root, mob.Root.Position)
         end
 
     elseif st == AUTO_LEVEL_STATES.CHECKING_QUEST_PROGRESS then
@@ -39247,8 +40112,15 @@ local CombatEngine = {
     _cachedTarget = nil,
     _cachedTargetAt = 0,
     _cachedTargetMode = nil,
+    _cachedSkillKeys = nil,
+    _cachedSkillSource = nil,
     _errorStreak = 0,
 }
+
+function CombatEngine:InvalidateSkillCache()
+    self._cachedSkillKeys = nil
+    self._cachedSkillSource = nil
+end
 
 function CombatEngine:OnStatusChanged(fn)
     table.insert(self._statusListeners, fn)
@@ -39260,6 +40132,10 @@ function CombatEngine:_setStatus(status, targetName, targetDist, lastAction)
     self.ActiveTargetDist = targetDist
     if lastAction ~= nil then
         self.LastAction = lastAction
+    end
+    if Runtime.Window and (Runtime.Window.Open == false or Runtime.Window.Minimized) then
+        self._lastSig = nil
+        return
     end
     local distText = targetDist and string.format("%.0f", targetDist) or "nil"
     local sig = table.concat({ self.Status, self.ActiveTargetName, distText, self.LastAction }, "|")
@@ -39295,6 +40171,9 @@ end
 
 function CombatEngine:GetSelectedSkillKeys()
     local raw = State.CombatSelectedSkills
+    if self._cachedSkillKeys and self._cachedSkillSource == raw then
+        return self._cachedSkillKeys
+    end
     local enabled = {}
     if type(raw) == "table" then
         for idx, val in ipairs(raw) do
@@ -39316,6 +40195,8 @@ function CombatEngine:GetSelectedSkillKeys()
             table.insert(ordered, key)
         end
     end
+    self._cachedSkillSource = raw
+    self._cachedSkillKeys = ordered
     return ordered
 end
 
@@ -39610,6 +40491,9 @@ BossManager = {
     _deadPaused = false,
     _notifiedModels = setmetatable({}, { __mode = "k" }),
     _statusListeners = {},
+    _classifyCache = {},
+    _classifyCount = 0,
+    _lastSyncVersion = -1,
 }
 
 function BossManager:OnStatusChanged(fn)
@@ -39624,34 +40508,58 @@ end
 
 function BossManager:ClassifyBoss(bossName)
     local nameStr = tostring(bossName or "")
+    local cached = self._classifyCache[nameStr]
+    if cached then
+        return cached[1], cached[2], cached[3]
+    end
+
+    local cat, loc, gated = BOSS_CATEGORIES.NORMAL, "Discovered (Unlisted)", false
     local lowerName = string.lower(nameStr)
+    local matched = false
 
     for _, entry in ipairs(ProgressionDB.WorldBosses.SummonBosses or {}) do
         if ProgressionDB.NameMatches(nameStr, { entry.Name }) then
-            return BOSS_CATEGORIES.SUMMON, entry.Location, true
+            cat, loc, gated = BOSS_CATEGORIES.SUMMON, entry.Location, true
+            matched = true
+            break
         end
     end
 
-    for _, entry in ipairs(ProgressionDB.WorldBosses.WorldBosses or {}) do
-        if ProgressionDB.NameMatches(nameStr, { entry.Name }) then
-            return BOSS_CATEGORIES.WORLD, entry.Location, false
+    if not matched then
+        for _, entry in ipairs(ProgressionDB.WorldBosses.WorldBosses or {}) do
+            if ProgressionDB.NameMatches(nameStr, { entry.Name }) then
+                cat, loc, gated = BOSS_CATEGORIES.WORLD, entry.Location, false
+                matched = true
+                break
+            end
         end
     end
 
-    if ProgressionDB.NameMatches(nameStr, ProgressionDB.WorldBosses.WantedPirates or {}) or string.find(lowerName, "wanted", 1, true) then
+    if not matched and (ProgressionDB.NameMatches(nameStr, ProgressionDB.WorldBosses.WantedPirates or {}) or string.find(lowerName, "wanted", 1, true)) then
         if string.find(lowerName, "boom", 1, true) then
-            return BOSS_CATEGORIES.WANTED, "Frost Island / Wanted Spawn", false
+            cat, loc, gated = BOSS_CATEGORIES.WANTED, "Frost Island / Wanted Spawn", false
+        else
+            cat, loc, gated = BOSS_CATEGORIES.WANTED, "Wanted Spawn (World)", false
         end
-        return BOSS_CATEGORIES.WANTED, "Wanted Spawn (World)", false
+        matched = true
     end
 
-    for _, stage in ipairs(ProgressionDB.Islands) do
-        if #stage.Bosses > 0 and ProgressionDB.NameMatches(nameStr, stage.Bosses) then
-            return BOSS_CATEGORIES.NORMAL, stage.Island, false
+    if not matched then
+        for _, stage in ipairs(ProgressionDB.Islands) do
+            if #stage.Bosses > 0 and ProgressionDB.NameMatches(nameStr, stage.Bosses) then
+                cat, loc, gated = BOSS_CATEGORIES.NORMAL, stage.Island, false
+                break
+            end
         end
     end
 
-    return BOSS_CATEGORIES.NORMAL, "Discovered (Unlisted)", false
+    if (self._classifyCount or 0) >= 512 then
+        table.clear(self._classifyCache)
+        self._classifyCount = 0
+    end
+    self._classifyCache[nameStr] = { cat, loc, gated }
+    self._classifyCount = (self._classifyCount or 0) + 1
+    return cat, loc, gated
 end
 
 function BossManager:_ensureHistory(bossName)
@@ -39780,8 +40688,17 @@ function BossManager:OnBossEvent(eventKind, bossName, model)
     self:_emitStatus()
 end
 
-function BossManager:SyncFromDiscovery()
+function BossManager:SyncFromDiscovery(forceSync)
     self:Init()
+    local curVer = Discovery._dataVersion or 0
+    if not forceSync and self._lastSyncVersion == curVer and next(self.History) ~= nil then
+        if self.CurrentTarget and not isValidCombatant(self.CurrentTarget) then
+            self.CurrentTarget = nil
+        end
+        return
+    end
+    self._lastSyncVersion = curVer
+
     local liveByName = {}
     local liveCount = 0
     for _, entry in ipairs(Discovery.Bosses) do
@@ -40043,8 +40960,7 @@ function BossManager:StartAutoBoss()
             end
 
             self.CurrentTarget = target
-            local offset = State.BossSafeMode and Vector3.new(0, math.max(State.ApproachOffset.Y, 10), 6) or State.ApproachOffset
-            local targetCf = target.Root.CFrame * CFrame.new(offset)
+            local targetCf = target.Root.CFrame * getApproachOffsetCFrame(State.BossSafeMode, 10, 6)
             local dist = (root.Position - targetCf.Position).Magnitude
             if dist > 7 then
                 self.Status = ("Approaching %s (%.0f st)"):format(target.Name, dist)
@@ -40053,7 +40969,7 @@ function BossManager:StartAutoBoss()
             else
                 self.Status = ("Tracking %s (HP: %.0f)"):format(target.Name, target.Humanoid.Health)
                 self:_emitStatus()
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(target.Root.Position.X, root.Position.Y, target.Root.Position.Z))
+                faceTargetIfNeeded(root, Vector3.new(target.Root.Position.X, root.Position.Y, target.Root.Position.Z))
             end
             return math.max(State.PollInterval, 0.15)
         end,
@@ -40153,10 +41069,10 @@ local function registerAllFeatures(uiRefs)
             end
             local closest = cachedClosest
             if closest and featToken == Runtime:GetFeatureToken("AutoApproachEnemy") then
-                local targetCf = closest.Root.CFrame * CFrame.new(State.ApproachOffset)
+                local targetCf = closest.Root.CFrame * getApproachOffsetCFrame(false)
                 local moveState = Movement:DriveTween("AutoApproachEnemy", targetCf, State.TweenSpeed, { ArrivalDist = 6 })
                 if moveState == "Arrived" and closest.Root.Parent then
-                    root.CFrame = CFrame.lookAt(root.Position, closest.Root.Position)
+                    faceTargetIfNeeded(root, closest.Root.Position)
                 end
             elseif Movement._owner == "AutoApproachEnemy" then
                 Movement:Cancel()
@@ -40239,19 +41155,39 @@ local function registerAllFeatures(uiRefs)
     Runtime._getScannerWorkerCount = function()
         return Discovery.ActiveScanWorkers or 0
     end
+    Runtime._getBenchmarkExtra = function()
+        return {
+            DiscoveryScanMs = Discovery.LastScanDurationMs or 0,
+            EspSyncMs = EspEngine._lastSyncMs or 0,
+            EspSyncMaxMs = EspEngine._maxSyncMs or 0,
+            EspActive = EspEngine:GetActiveCount(),
+            CacheSizes = {
+                TrackedDiscovery = Discovery:GetTotalTrackedCount(),
+                NormCache = NORM_CACHE_COUNT or 0,
+                BossClassify = BossManager._classifyCount or 0,
+            },
+        }
+    end
+    local _collectorTargets = {}
     Runtime._onClearTempCaches = function()
         table.clear(chestCooldowns)
         table.clear(fruitCooldowns)
         table.clear(dropCooldowns)
+        table.clear(_collectorTargets)
+        ProgressionDB.ClearNormCache()
+        table.clear(BossManager._classifyCache)
+        BossManager._classifyCount = 0
+        BossManager._lastSyncVersion = -1
+        CombatEngine:InvalidateSkillCache()
         Discovery:ClearTemporaryCache()
         NetworkUtil:ClearVisited()
         if uiRefs.ResetUICaches then
             pcall(uiRefs.ResetUICaches)
         end
     end
-
     local function collectNearestFromList(featureId, entries, cooldowns, cooldownSec, maxDist, extraValidFn, lootKind)
         if #entries == 0 then
+            _collectorTargets[featureId] = nil
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
@@ -40260,29 +41196,53 @@ local function registerAllFeatures(uiRefs)
         local root = CharacterUtil.GetRoot()
         local hum = CharacterUtil.GetHumanoid()
         if not root or not hum or hum.Health <= 0 then
+            _collectorTargets[featureId] = nil
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
             return false
         end
         local now = os.clock()
-        local bestEntry, bestDist, bestPart = nil, maxDist or math.huge, nil
-        for _, entry in ipairs(entries) do
-            local inst = entry.Instance
-            local part = entry.BasePart or (inst and findPrimaryBasePart(inst))
-            if inst and inst.Parent and part and part.Parent then
-                local cdUntil = cooldowns[inst] or 0
-                if now >= cdUntil and (not extraValidFn or extraValidFn(entry)) then
-                    local d = (part.Position - root.Position).Magnitude
-                    if d < bestDist then
-                        bestDist = d
-                        bestEntry = entry
-                        bestPart = part
+        local limit = maxDist or math.huge
+        local bestEntry, bestPart = nil, nil
+        local cached = _collectorTargets[featureId]
+        if cached and Movement._owner == featureId and (now - cached.scanAt) < 0.9 then
+            local cEntry, cPart = cached.entry, cached.part
+            local cInst = cEntry and cEntry.Instance
+            if cInst and cInst.Parent and cPart and cPart.Parent and now >= (cooldowns[cInst] or 0)
+                and (not extraValidFn or extraValidFn(cEntry))
+                and (cPart.Position - root.Position).Magnitude < limit then
+                bestEntry = cEntry
+                bestPart = cPart
+            else
+                _collectorTargets[featureId] = nil
+            end
+        end
+
+        if not bestEntry then
+            local bestDist = limit
+            for _, entry in ipairs(entries) do
+                local inst = entry.Instance
+                local part = entry.BasePart or (inst and findPrimaryBasePart(inst))
+                if inst and inst.Parent and part and part.Parent then
+                    local cdUntil = cooldowns[inst] or 0
+                    if now >= cdUntil and (not extraValidFn or extraValidFn(entry)) then
+                        local d = (part.Position - root.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestEntry = entry
+                            bestPart = part
+                        end
                     end
                 end
             end
+            if bestEntry and bestPart then
+                _collectorTargets[featureId] = { entry = bestEntry, part = bestPart, scanAt = now }
+            end
         end
+
         if not bestEntry or not bestPart then
+            _collectorTargets[featureId] = nil
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
@@ -40293,6 +41253,7 @@ local function registerAllFeatures(uiRefs)
         Movement:DriveTween(featureId, bestPart.CFrame * CFrame.new(0, 3, 0), State.TweenSpeed, {
             ArrivalDist = 6,
             OnArrived = function()
+                _collectorTargets[featureId] = nil
                 if not Runtime:IsEnabled(featureId) or not pickedInst.Parent then
                     cooldowns[pickedInst] = os.clock() + 8
                     return
@@ -40315,6 +41276,7 @@ local function registerAllFeatures(uiRefs)
             return math.max(State.PollInterval, 0.3)
         end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
+        _collectorTargets["AutoCollectChests"] = nil
         if Movement._owner == "AutoCollectChests" then
             Movement:Cancel()
         end
@@ -40340,6 +41302,7 @@ local function registerAllFeatures(uiRefs)
             return math.max(State.PollInterval, 0.35)
         end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
+        _collectorTargets["AutoCollectFruits"] = nil
         if Movement._owner == "AutoCollectFruits" then
             Movement:Cancel()
         end
@@ -40352,88 +41315,125 @@ local function registerAllFeatures(uiRefs)
             return math.max(State.PollInterval, 0.3)
         end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
+        _collectorTargets["AutoCollectDrops"] = nil
         if Movement._owner == "AutoCollectDrops" then
             Movement:Cancel()
         end
     end)
 
-    -- WalkSpeed
-    Runtime:RegisterFeature("WalkSpeed", function()
-        local hum = CharacterUtil.GetHumanoid()
-        if hum then
-            local origSpeed = hum.WalkSpeed
+    -- WalkSpeed (event-driven property watcher; zero polling loop)
+    local function applyWalkSpeed(h)
+        if not h or Runtime.Destroyed or not Runtime:IsEnabled("WalkSpeed") then
+            return
+        end
+        if not Runtime.Backups["WalkSpeed"] then
+            local origSpeed = h.WalkSpeed
             Runtime:SaveBackup("WalkSpeed", function()
-                local h = CharacterUtil.GetHumanoid()
-                if h then
-                    h.WalkSpeed = origSpeed
+                local cur = CharacterUtil.GetHumanoid()
+                if cur then
+                    cur.WalkSpeed = origSpeed
                 end
             end)
-            hum.WalkSpeed = State.WalkSpeedValue
         end
-        Runtime:SpawnFeatureLoop("WalkSpeed", function()
-            local h = CharacterUtil.GetHumanoid()
-            if h then
-                if not Runtime.Backups["WalkSpeed"] then
-                    local origSpeed = h.WalkSpeed
-                    Runtime:SaveBackup("WalkSpeed", function()
-                        local cur = CharacterUtil.GetHumanoid()
-                        if cur then
-                            cur.WalkSpeed = origSpeed
-                        end
-                    end)
-                end
-                if h.WalkSpeed ~= State.WalkSpeedValue then
-                    h.WalkSpeed = State.WalkSpeedValue
-                end
+        local target = tonumber(State.WalkSpeedValue) or 16
+        if h.WalkSpeed ~= target then
+            h.WalkSpeed = target
+        end
+    end
+    local function bindWalkSpeedChar(char)
+        Runtime:ClearBucket("WalkSpeedWatch")
+        if not char or Runtime.Destroyed or not Runtime:IsEnabled("WalkSpeed") then
+            return
+        end
+        local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
+        if not h or Runtime.Destroyed or not Runtime:IsEnabled("WalkSpeed") then
+            return
+        end
+        applyWalkSpeed(h)
+        Runtime:TrackConnection("WalkSpeedWatch", h:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+            applyWalkSpeed(h)
+        end))
+    end
+    Runtime:RegisterFeature("WalkSpeed", function()
+        local initChar = CharacterUtil.GetCharacter()
+        if initChar then
+            if initChar:FindFirstChildOfClass("Humanoid") then
+                bindWalkSpeedChar(initChar)
+            else
+                Runtime:Spawn("WalkSpeedWatch", function()
+                    bindWalkSpeedChar(initChar)
+                end)
             end
-        end, function()
-            return 0.25
-        end, { Priority = Runtime.Priority.HIGH, MobileMultiplier = 1.4 })
+        end
+        Runtime:TrackConnection("WalkSpeed", LocalPlayer.CharacterAdded:Connect(function(newChar)
+            Runtime:Spawn("WalkSpeedWatch", function()
+                bindWalkSpeedChar(newChar)
+            end)
+        end))
     end, function()
+        Runtime:ClearBucket("WalkSpeedWatch")
         Runtime:RestoreBackup("WalkSpeed")
     end)
 
-    -- JumpPower
-    Runtime:RegisterFeature("JumpPower", function()
-        local hum = CharacterUtil.GetHumanoid()
-        if hum then
-            local origPower = hum.JumpPower
-            local origUse = hum.UseJumpPower
+    -- JumpPower (event-driven property watcher; zero polling loop)
+    local function applyJumpPower(h)
+        if not h or Runtime.Destroyed or not Runtime:IsEnabled("JumpPower") then
+            return
+        end
+        if not Runtime.Backups["JumpPower"] then
+            local origPower = h.JumpPower
+            local origUse = h.UseJumpPower
             Runtime:SaveBackup("JumpPower", function()
-                local h = CharacterUtil.GetHumanoid()
-                if h then
-                    h.UseJumpPower = origUse
-                    h.JumpPower = origPower
+                local cur = CharacterUtil.GetHumanoid()
+                if cur then
+                    cur.UseJumpPower = origUse
+                    cur.JumpPower = origPower
                 end
             end)
-            hum.UseJumpPower = true
-            hum.JumpPower = State.JumpPowerValue
         end
-        Runtime:SpawnFeatureLoop("JumpPower", function()
-            local h = CharacterUtil.GetHumanoid()
-            if h then
-                if not Runtime.Backups["JumpPower"] then
-                    local origPower = h.JumpPower
-                    local origUse = h.UseJumpPower
-                    Runtime:SaveBackup("JumpPower", function()
-                        local cur = CharacterUtil.GetHumanoid()
-                        if cur then
-                            cur.UseJumpPower = origUse
-                            cur.JumpPower = origPower
-                        end
-                    end)
-                end
-                if not h.UseJumpPower then
-                    h.UseJumpPower = true
-                end
-                if h.JumpPower ~= State.JumpPowerValue then
-                    h.JumpPower = State.JumpPowerValue
-                end
+        if not h.UseJumpPower then
+            h.UseJumpPower = true
+        end
+        local target = tonumber(State.JumpPowerValue) or 50
+        if h.JumpPower ~= target then
+            h.JumpPower = target
+        end
+    end
+    local function bindJumpPowerChar(char)
+        Runtime:ClearBucket("JumpPowerWatch")
+        if not char or Runtime.Destroyed or not Runtime:IsEnabled("JumpPower") then
+            return
+        end
+        local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
+        if not h or Runtime.Destroyed or not Runtime:IsEnabled("JumpPower") then
+            return
+        end
+        applyJumpPower(h)
+        Runtime:TrackConnection("JumpPowerWatch", h:GetPropertyChangedSignal("JumpPower"):Connect(function()
+            applyJumpPower(h)
+        end))
+        Runtime:TrackConnection("JumpPowerWatch", h:GetPropertyChangedSignal("UseJumpPower"):Connect(function()
+            applyJumpPower(h)
+        end))
+    end
+    Runtime:RegisterFeature("JumpPower", function()
+        local initChar = CharacterUtil.GetCharacter()
+        if initChar then
+            if initChar:FindFirstChildOfClass("Humanoid") then
+                bindJumpPowerChar(initChar)
+            else
+                Runtime:Spawn("JumpPowerWatch", function()
+                    bindJumpPowerChar(initChar)
+                end)
             end
-        end, function()
-            return 0.25
-        end, { Priority = Runtime.Priority.HIGH, MobileMultiplier = 1.4 })
+        end
+        Runtime:TrackConnection("JumpPower", LocalPlayer.CharacterAdded:Connect(function(newChar)
+            Runtime:Spawn("JumpPowerWatch", function()
+                bindJumpPowerChar(newChar)
+            end)
+        end))
     end, function()
+        Runtime:ClearBucket("JumpPowerWatch")
         Runtime:RestoreBackup("JumpPower")
     end)
 
@@ -40507,6 +41507,9 @@ local function registerAllFeatures(uiRefs)
         end)
 
         local conn = RunService.Stepped:Connect(function()
+            if Movement._activeTween ~= nil then
+                return
+            end
             local char = CharacterUtil.GetCharacter()
             if not char then
                 return
@@ -40595,11 +41598,14 @@ local function registerAllFeatures(uiRefs)
                 end
             end
             -- Mobile / Touch fallback uses Humanoid.MoveDirection projected along camera pitch
-            local horiz = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
-            if moveDir.Magnitude == 0 and horiz.Magnitude > 0.05 then
-                local flat = horiz.Unit
-                local forwardBias = flat:Dot(Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z))
-                moveDir = flat + Vector3.new(0, cam.CFrame.LookVector.Y * forwardBias, 0)
+            if moveDir.Magnitude == 0 then
+                local md = hum.MoveDirection
+                if math.abs(md.X) > 0.05 or math.abs(md.Z) > 0.05 then
+                    local horiz = Vector3.new(md.X, 0, md.Z)
+                    local flat = horiz.Unit
+                    local forwardBias = flat:Dot(Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z))
+                    moveDir = flat + Vector3.new(0, cam.CFrame.LookVector.Y * forwardBias, 0)
+                end
             end
 
             if moveDir.Magnitude > 0 then
@@ -40731,29 +41737,49 @@ local function registerAllFeatures(uiRefs)
 
         local featToken = Runtime:GetFeatureToken("LowGfx")
         Runtime:Spawn("LowGfx", function()
-            local list = Workspace:GetDescendants()
+            local stack = {}
+            local topKids = Workspace:GetChildren()
+            for i = #topKids, 1, -1 do
+                local ch = topKids[i]
+                if ch ~= Workspace.CurrentCamera and not ch:IsA("Terrain") then
+                    table.insert(stack, ch)
+                end
+            end
+            local prof = Runtime:GetProfileConfig()
+            local applyBatch = math.max(prof.ScanBatchSize or 200, 120)
+            local sliceBudget = math.max(prof.ScanSliceBudgetSec or 0.003, 0.002)
             local sliceStart = os.clock()
-            local applyBatch = (State and State.MobilePerfMode) and 250 or 500
-            for idx, inst in ipairs(list) do
-                if featToken ~= Runtime:GetFeatureToken("LowGfx") or not Runtime:IsEnabled("LowGfx") or Runtime.Destroyed then
+            local visited = 0
+            while #stack > 0 and not Runtime.Destroyed do
+                if featToken ~= Runtime:GetFeatureToken("LowGfx") or not Runtime:IsEnabled("LowGfx") then
                     return
                 end
-                if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") then
-                    if inst.Enabled then
-                        changedEffects[inst] = true
-                        inst.Enabled = false
+                local inst = table.remove(stack)
+                visited += 1
+                if inst and inst.Parent then
+                    if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") then
+                        if inst.Enabled then
+                            changedEffects[inst] = true
+                            inst.Enabled = false
+                        end
+                    elseif inst:IsA("BasePart") and inst.Material ~= Enum.Material.SmoothPlastic then
+                        if partCount < MAX_TRACKED_PARTS then
+                            changedParts[inst] = inst.Material
+                            partCount += 1
+                            inst.Material = Enum.Material.SmoothPlastic
+                        elseif partCount == MAX_TRACKED_PARTS then
+                            partCount += 1
+                            Runtime:RecordPerfWarning("LowGfx", "Part cap (" .. MAX_TRACKED_PARTS .. ") reached; skipping additional part material mutations for safe reversibility")
+                        end
                     end
-                elseif inst:IsA("BasePart") and inst.Material ~= Enum.Material.SmoothPlastic then
-                    if partCount < MAX_TRACKED_PARTS then
-                        changedParts[inst] = inst.Material
-                        partCount += 1
-                        inst.Material = Enum.Material.SmoothPlastic
-                    elseif partCount == MAX_TRACKED_PARTS then
-                        partCount += 1
-                        Runtime:RecordPerfWarning("LowGfx", "Part cap (" .. MAX_TRACKED_PARTS .. ") reached; skipping additional part material mutations for safe reversibility")
+                    local okCh, kids = pcall(inst.GetChildren, inst)
+                    if okCh and kids then
+                        for i = #kids, 1, -1 do
+                            table.insert(stack, kids[i])
+                        end
                     end
                 end
-                if idx % applyBatch == 0 or (os.clock() - sliceStart) >= 0.003 then
+                if visited % applyBatch == 0 or (os.clock() - sliceStart) >= sliceBudget then
                     task.wait()
                     sliceStart = os.clock()
                 end
@@ -40820,6 +41846,19 @@ local function buildUI()
 
     local uiRefs = {}
     registerAllFeatures(uiRefs)
+
+    Runtime._onCriticalEnter = function()
+        EspEngine:ClearAll()
+        if Library and type(Library.Flags) == "table" then
+            for _, espFlag in ipairs({ "Bosses_ESP", "Fruits_ESP", "Chests_ESP", "Farming_DropsESP" }) do
+                local fl = Library.Flags[espFlag]
+                if fl and type(fl.Get) == "function" and fl:Get() == true and type(fl.Set) == "function" then
+                    pcall(fl.Set, fl, false, true)
+                end
+            end
+        end
+        Runtime:Notify("Config", "Critical FPS (<15)", "ESP disabled and background Discovery paused to stabilize frame time.", "Warning", 4)
+    end
 
     Runtime._onBeforeDestroy = function()
         pcall(Movement.Cancel, Movement)
@@ -41820,6 +42859,7 @@ local function buildUI()
         Flag = "Combat_SelectedSkills",
         Callback = function(v)
             State.CombatSelectedSkills = type(v) == "table" and v or {}
+            CombatEngine:InvalidateSkillCache()
         end,
     })
     TabCombat:Slider({
@@ -42008,12 +43048,22 @@ local function buildUI()
     local lastBossDropdownSig = nil
     local lastBossTableSig = nil
     local bossTableDirty = true
+    local bossDropdownDirty = false
     uiRefs.UpdateBossUI = function(refreshDropdown)
         if Runtime.Destroyed then
             return
         end
-        BossManager:SyncFromDiscovery()
         if refreshDropdown then
+            bossDropdownDirty = true
+        end
+        if Window.Open == false or Window.Minimized then
+            bossTableDirty = true
+            return
+        end
+
+        BossManager:SyncFromDiscovery()
+        if refreshDropdown or bossDropdownDirty then
+            bossDropdownDirty = false
             local bNames = BossManager:GetFilteredBossNames()
             local bSig = table.concat(bNames, "|")
             if bSig ~= lastBossDropdownSig then
@@ -42054,7 +43104,7 @@ local function buildUI()
             bossStatuses.SpawnState:Set(spawnText)
         end
 
-        if Window.Open == false or Window.Minimized or Window.CurrentTab ~= TabBosses then
+        if Window.CurrentTab ~= TabBosses then
             bossTableDirty = true
             return
         end
@@ -42072,8 +43122,8 @@ local function buildUI()
         end
     end
     uiRefs.FlushBossTable = function()
-        if bossTableDirty then
-            uiRefs.UpdateBossUI(false)
+        if bossTableDirty or bossDropdownDirty then
+            uiRefs.UpdateBossUI(bossDropdownDirty)
         end
     end
     uiRefs.ResetBossCache = function()
@@ -42081,6 +43131,7 @@ local function buildUI()
         lastBossDropdownSig = nil
         lastBossTableSig = nil
         bossTableDirty = true
+        bossDropdownDirty = true
     end
     BossManager:OnStatusChanged(function()
         if uiRefs.UpdateBossUI then
@@ -42913,7 +43964,15 @@ local function buildUI()
         Step = 2,
         Default = State.WalkSpeedValue,
         Flag = "Misc_WalkSpeedVal",
-        Callback = function(v) State.WalkSpeedValue = v end,
+        Callback = function(v)
+            State.WalkSpeedValue = v
+            if Runtime:IsEnabled("WalkSpeed") then
+                local h = CharacterUtil.GetHumanoid()
+                if h and h.WalkSpeed ~= v then
+                    h.WalkSpeed = v
+                end
+            end
+        end,
     })
     TabMisc:Toggle({
         Name = "JumpPower Override",
@@ -42928,7 +43987,20 @@ local function buildUI()
         Step = 5,
         Default = State.JumpPowerValue,
         Flag = "Misc_JumpPowerVal",
-        Callback = function(v) State.JumpPowerValue = v end,
+        Callback = function(v)
+            State.JumpPowerValue = v
+            if Runtime:IsEnabled("JumpPower") then
+                local h = CharacterUtil.GetHumanoid()
+                if h then
+                    if not h.UseJumpPower then
+                        h.UseJumpPower = true
+                    end
+                    if h.JumpPower ~= v then
+                        h.JumpPower = v
+                    end
+                end
+            end
+        end,
     })
     TabMisc:Toggle({
         Name = "Infinite Jump",
@@ -43022,7 +44094,70 @@ local function buildUI()
     })
 
     -- ---- TAB 11: SETTINGS ----
+    TabSettings:Section("Performance Profile & Adaptive Status")
+    local settingsPerfStatuses = TabSettings:Statuses({
+        { Name = "PerfState", Value = "NORMAL (Avg --)", Style = "Badge", Tone = "Success" },
+        { Name = "ActiveOpts", Value = "Standard", Style = "Stat" },
+        { Name = "MemPressure", Value = "Low", Style = "Stat" },
+    }, { Columns = 3, Header = "Controller Status" })
+    local setSettingsPerfStatus = makeStatusSetter(settingsPerfStatuses)
+
     TabSettings:Section("Performance & Discovery Tuning")
+    TabSettings:Dropdown({
+        Name = "Performance Profile",
+        Desc = "Auto dynamically scales between HIGH, BALANCED, and LOW using rolling FPS, trend, backlog, and Lua memory pressure",
+        Options = { "Auto", "LOW", "BALANCED", "HIGH" },
+        Default = State.PerfProfile or "Auto",
+        Flag = "Settings_PerfProfile",
+        Callback = function(v)
+            State.PerfProfile = tostring(v or "Auto")
+            if State.PerfProfile ~= "Auto" and State.PerfProfile ~= "LOW" and State.LowEndMode then
+                State.LowEndMode = false
+                local lowFlag = Runtime.Library and Runtime.Library.Flags and Runtime.Library.Flags["Settings_LowEndMode"]
+                if lowFlag and type(lowFlag.Set) == "function" then
+                    pcall(lowFlag.Set, lowFlag, false, true)
+                end
+            end
+            EspEngine:SyncSettings()
+            Runtime:Debug("Perf", "Performance Profile = " .. tostring(State.PerfProfile))
+            if uiRefs.SyncSystemTelemetry then
+                uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps, true)
+            end
+        end,
+    })
+    TabSettings:Toggle({
+        Name = "Low-End Device Mode (Intel HD / <15 FPS)",
+        Desc = "Locks LOW profile: Sync 4s, Island 6s, Enemy 2.5s, Fruit/Drop 5s, ESP 2-3Hz (max 15 / 1800st), Batch 100, Budget 2.5ms",
+        Default = State.LowEndMode,
+        Flag = "Settings_LowEndMode",
+        Callback = function(v)
+            State.LowEndMode = v == true
+            Runtime.Perf.RecoveryMultiplier = State.LowEndMode and 1.35 or 1.0
+            EspEngine:SyncSettings()
+            Runtime:Debug("Perf", "Low-End Device Mode = " .. tostring(State.LowEndMode))
+            if uiRefs.SyncSystemTelemetry then
+                uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps, true)
+            end
+        end,
+    })
+    TabSettings:Toggle({
+        Name = "Auto Performance Adjustment",
+        Desc = "Multi-signal hysteresis controller (Avg FPS, FPS trend, scheduler backlog & memory pressure); disabling preserves manual settings",
+        Default = State.AutoPerfAdjust,
+        Flag = "Settings_AutoPerfAdjust",
+        Callback = function(v)
+            State.AutoPerfAdjust = v == true
+            if not State.AutoPerfAdjust then
+                Runtime.Perf.SuspendedDiscovery = false
+                Runtime.Perf.CriticalEspSuspended = false
+                Runtime.Perf.RecoveryMultiplier = State.LowEndMode and 1.35 or 1.0
+            end
+            Runtime:Debug("Perf", "Auto Performance Adjustment = " .. tostring(State.AutoPerfAdjust))
+            if uiRefs.SyncSystemTelemetry then
+                uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps, true)
+            end
+        end,
+    })
     TabSettings:Slider({
         Name = "Feature Poll Interval",
         Min = 0.1,
@@ -43288,12 +44423,15 @@ local function buildUI()
     -- ---- TAB 12: DEBUG ----
     TabDebug:Section("Live Performance & Error Telemetry")
     local debugStatuses = TabDebug:Statuses({
+        { Name = "PerfState", Value = "NORMAL", Style = "Badge", Tone = "Success" },
         { Name = "FPS", Value = "--", Style = "Stat" },
         { Name = "Ping", Value = "N/A", Style = "Stat" },
         { Name = "LuaMem", Value = "N/A", Style = "Stat" },
         { Name = "ActiveLoops", Value = "0", Style = "Stat" },
         { Name = "Workers", Value = "0", Style = "Stat" },
         { Name = "SchedTasks", Value = "0", Style = "Stat" },
+        { Name = "SkippedTasks", Value = "0", Style = "Stat" },
+        { Name = "IslandSyncMs", Value = "--", Style = "Stat" },
         { Name = "TaskRuns", Value = "0", Style = "Stat" },
         { Name = "TaskTime", Value = "--", Style = "Stat" },
         { Name = "SlowTasks", Value = "0 Slow", Style = "Badge", Tone = "Success" },
@@ -43377,9 +44515,10 @@ local function buildUI()
             Name = "Copy Debug Log",
             Icon = "clipboard",
             Callback = function()
-                copyTextWithFeedback("Debug Log", Runtime:GetDebugReport(), {
+                local payload = Runtime:GetDebugReport() .. "\n\n" .. Runtime:GetBenchmarkReportText()
+                copyTextWithFeedback("Debug Log", payload, {
                     SuccessTitle = "Debug Log Copied",
-                    SuccessMessage = ("Debug Log copied to clipboard (%d lines)."):format(#Runtime.DebugLogs),
+                    SuccessMessage = ("Debug Log + Benchmark Snapshot copied (%d log lines)."):format(#Runtime.DebugLogs),
                 })
             end,
         },
@@ -43485,8 +44624,10 @@ local function buildUI()
     local lastDebugLogSig = nil
     local lastPerfWarnSig = nil
     local lastSchedSig = nil
+    local lastUiTelemetryAt = 0
+    local lastDebugTelemetryAt = 0
     local dirtyLootTable = false
-    uiRefs.SyncSystemTelemetry = function(measuredFps)
+    uiRefs.SyncSystemTelemetry = function(measuredFps, forceRefresh)
         if Runtime.Destroyed then
             return
         end
@@ -43495,33 +44636,34 @@ local function buildUI()
             if not Runtime.Perf.MinFps or measuredFps < Runtime.Perf.MinFps then
                 Runtime.Perf.MinFps = measuredFps
             end
-            Runtime.Perf.Throttled = measuredFps < 22
-            if Runtime.Perf.Throttled then
-                Runtime:RecordPerfWarning("LowFPS", ("Low FPS (%.0f); UI/ESP polling throttled"):format(measuredFps))
-            end
-        end
-
-        local okMem, kbVal = pcall(collectgarbage, "count")
-        local memMb = (okMem and type(kbVal) == "number") and (kbVal / 1024) or nil
-        if memMb then
-            Runtime.Perf.LuaMemMb = memMb
-            if memMb > (Runtime.Perf.PeakLuaMemMb or 0) then
-                Runtime.Perf.PeakLuaMemMb = memMb
-            end
-            if memMb >= 256 then
-                Runtime:RecordPerfWarning("HighMem", ("High Lua memory (%.1f MB)"):format(memMb))
-            end
         end
 
         local windowOpen = Window and Window.Open ~= false and not Window.Minimized
-        local activeFeats = Runtime:GetActiveFeatures()
-        local activeWorkers = Runtime:GetActiveWorkerCounts()
-        local connCount = Runtime:GetManagedConnectionCount()
-
         if not windowOpen then
             dirtyLootTable = true
             return
         end
+
+        local now = os.clock()
+        local uiProf = Runtime:GetProfileConfig()
+        if not forceRefresh and (now - lastUiTelemetryAt) < (uiProf.UiPollIntervalSec or 0.4) and not isTabVisible(TabSettings) then
+            return
+        end
+        lastUiTelemetryAt = now
+
+        if isTabVisible(TabSettings) then
+            local pState = Runtime.Perf.PerfState or "NORMAL"
+            local avgStr = Runtime.Perf.AvgFps and string.format("%.1f", Runtime.Perf.AvgFps) or "--"
+            local pTone = pState == "CRITICAL" and "Error" or (pState == "LOW_PERFORMANCE" and "Warning" or "Success")
+            local modeSuffix = (State.AutoPerfAdjust == false and " [Auto Off]") or (State.LowEndMode and " [Low-End]" or (" [" .. (State.PerfProfile or "Auto") .. "]"))
+            setSettingsPerfStatus("PerfState", ("%s (Avg %s FPS)%s"):format(pState, avgStr, modeSuffix), pTone)
+            setSettingsPerfStatus("ActiveOpts", Runtime:GetActiveOptimizationsSummary())
+            local memStr = Runtime.Perf.LuaMemMb and string.format("%s (%.1f MB)", Runtime.Perf.MemoryPressure or "Low", Runtime.Perf.LuaMemMb) or (Runtime.Perf.MemoryPressure or "Low")
+            local memTone = Runtime.Perf.MemoryPressure == "High" and "Error" or (Runtime.Perf.MemoryPressure == "Moderate" and "Warning" or "Success")
+            setSettingsPerfStatus("MemPressure", memStr, memTone)
+        end
+
+        local activeFeats = Runtime:GetActiveFeatures()
 
         local activeText = #activeFeats > 0 and table.concat(activeFeats, ", ") or "None"
         if #activeText > 38 then
@@ -43612,7 +44754,22 @@ local function buildUI()
             setServerStatus("VisitedCache", tostring(NetworkUtil:GetVisitedCount()) .. " servers")
         end
 
-        if isTabVisible(TabDebug) then
+        if isTabVisible(TabDebug) and (forceRefresh or (now - lastDebugTelemetryAt) >= LOW_END_PROFILE.DebugTelemetrySec) then
+            lastDebugTelemetryAt = now
+            local okMem, kbVal = pcall(collectgarbage, "count")
+            local memMb = (okMem and type(kbVal) == "number") and (kbVal / 1024) or nil
+            if memMb then
+                Runtime.Perf.LuaMemMb = memMb
+                if memMb > (Runtime.Perf.PeakLuaMemMb or 0) then
+                    Runtime.Perf.PeakLuaMemMb = memMb
+                end
+                if memMb >= 256 then
+                    Runtime:RecordPerfWarning("HighMem", ("High Lua memory (%.1f MB)"):format(memMb))
+                end
+            end
+
+            local activeWorkers = Runtime:GetActiveWorkerCounts()
+            local connCount = Runtime:GetManagedConnectionCount()
             local pingStr = "N/A"
             pcall(function()
                 local item = StatsService.Network.ServerStatsItem["Data Ping"]
@@ -43625,15 +44782,21 @@ local function buildUI()
                 end
             end)
 
-            local fpsDisplay = Runtime.Perf.Fps and string.format("%.0f", Runtime.Perf.Fps) or "--"
-            setDebugStatus("FPS", fpsDisplay)
+            local pState = Runtime.Perf.PerfState or "NORMAL"
+            local pTone = pState == "CRITICAL" and "Error" or (pState == "LOW_PERFORMANCE" and "Warning" or "Success")
+            setDebugStatus("PerfState", ("%s [%s]"):format(pState, Runtime:GetActiveOptimizationsSummary()), pTone)
+            local avgStr = Runtime.Perf.AvgFps and string.format("%.1f", Runtime.Perf.AvgFps) or "--"
+            local curStr = Runtime.Perf.Fps and string.format("%.0f", Runtime.Perf.Fps) or "--"
+            setDebugStatus("FPS", ("%s (Avg %s, %+.1f)"):format(curStr, avgStr, Runtime.Perf.FpsTrend or 0))
             setDebugStatus("Ping", pingStr)
-            setDebugStatus("LuaMem", memMb and string.format("%.1f MB (Peak %.1f)", memMb, Runtime.Perf.PeakLuaMemMb or memMb) or "N/A")
+            setDebugStatus("LuaMem", memMb and string.format("%.1f MB (%s, Peak %.1f)", memMb, Runtime.Perf.MemoryPressure or "Low", Runtime.Perf.PeakLuaMemMb or memMb) or "N/A")
             local activeStr = #activeFeats > 0 and (tostring(#activeFeats) .. " (" .. activeFeats[1] .. (#activeFeats > 1 and ",+" .. (#activeFeats - 1) or "") .. ")") or "0"
             setDebugStatus("ActiveLoops", activeStr)
             setDebugStatus("Workers", tostring(activeWorkers))
             local snap = Runtime:GetSchedulerSnapshot()
             setDebugStatus("SchedTasks", ("%d / %d (%.1fms)"):format(snap.ActiveCount, snap.TotalCount, snap.LastFrameMs))
+            setDebugStatus("SkippedTasks", tostring(snap.TotalSkipped or 0))
+            setDebugStatus("IslandSyncMs", ("%.2f / %.2f ms"):format(snap.MainIslandAvgMs or 0, snap.MainIslandMaxMs or 0))
             setDebugStatus("TaskRuns", tostring(snap.TotalExecutions))
             setDebugStatus("TaskTime", ("%.2f / %.2f ms"):format(snap.AvgTaskMs, snap.MaxTaskMs))
             setDebugStatus("SlowTasks", ("%d Slow / %d Ovr"):format(snap.SlowTotal, snap.OverBudgetFrames), snap.SlowTotal > 0 and "Warning" or "Success")
@@ -43828,9 +44991,15 @@ local function buildUI()
         end
     end
 
+    local lastDropCatVers = {}
+    local discoveryUiDirty = false
+
     uiRefs.FlushActiveTab = function(tabObj)
         if Runtime.Destroyed then
             return
+        end
+        if discoveryUiDirty and Window.Open ~= false and not Window.Minimized then
+            uiRefs.UpdateDiscoveryUI()
         end
         tabObj = tabObj or Window.CurrentTab
         if tabObj == TabHome and dirtyTables.Home then
@@ -43847,17 +45016,26 @@ local function buildUI()
             syncDebugTables()
         end
         if uiRefs.SyncSystemTelemetry then
-            uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps)
+            uiRefs.SyncSystemTelemetry(Runtime.Perf.Fps, true)
+        end
+    end
+    Runtime._onUiShown = function()
+        if not Runtime.Destroyed and uiRefs.FlushActiveTab then
+            uiRefs.FlushActiveTab()
         end
     end
 
     uiRefs.ResetUICaches = function()
         table.clear(dropdownSigs)
         table.clear(tableSigs)
+        table.clear(lastDropCatVers)
+        discoveryUiDirty = true
         lastLootSig = nil
         lastDebugLogSig = nil
         lastPerfWarnSig = nil
         lastSchedSig = nil
+        lastUiTelemetryAt = 0
+        lastDebugTelemetryAt = 0
         dirtyLootTable = true
         uiRefs._lastTpSig = nil
         dirtyTables.Home = true
@@ -43876,28 +45054,63 @@ local function buildUI()
         end
     end)
 
-    -- Wire shared UI refresh callback
+    -- Wire shared UI refresh callback (defers dropdown/table rebuilds when minimized/closed)
     function uiRefs.UpdateDiscoveryUI()
         if Runtime.Destroyed then
             return
         end
-        if refreshDropdownIfChanged("enemy", enemyDropdown, Discovery:GetUniqueNames(Discovery.Enemies)) then
-            State.SelectedEnemy = enemyDropdown:Get()
+        local summary = ("%dE %dB %dN %dQ %dF %dC"):format(
+            #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #(Discovery.QuestActors or {}), #Discovery.Fruits, #Discovery.Chests
+        )
+        State.DiscoveryStatusText = summary
+        uiRefs.SetStatus("Discovery", summary, "Success")
+        uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
+        uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
+
+        if Window.Open == false or Window.Minimized then
+            discoveryUiDirty = true
+            return
         end
-        if refreshDropdownIfChanged("fruit", fruitDropdown, Discovery:GetUniqueNames(Discovery.Fruits)) then
-            State.SelectedFruit = fruitDropdown:Get()
+        discoveryUiDirty = false
+        local tUi0 = os.clock()
+
+        local cv = Discovery._catVers or {}
+        if lastDropCatVers.Enemies ~= cv.Enemies then
+            lastDropCatVers.Enemies = cv.Enemies
+            if refreshDropdownIfChanged("enemy", enemyDropdown, Discovery:GetUniqueNames(Discovery.Enemies)) then
+                State.SelectedEnemy = enemyDropdown:Get()
+            end
         end
-        if refreshDropdownIfChanged("chest", chestDropdown, Discovery:GetUniqueNames(Discovery.Chests)) then
-            State.SelectedChest = chestDropdown:Get()
+        if lastDropCatVers.Fruits ~= cv.Fruits then
+            lastDropCatVers.Fruits = cv.Fruits
+            if refreshDropdownIfChanged("fruit", fruitDropdown, Discovery:GetUniqueNames(Discovery.Fruits)) then
+                State.SelectedFruit = fruitDropdown:Get()
+            end
         end
-        if refreshDropdownIfChanged("drop", dropDropdown, Discovery:GetUniqueNames(Discovery.Drops)) then
-            State.SelectedDrop = dropDropdown:Get()
+        if lastDropCatVers.Chests ~= cv.Chests then
+            lastDropCatVers.Chests = cv.Chests
+            if refreshDropdownIfChanged("chest", chestDropdown, Discovery:GetUniqueNames(Discovery.Chests)) then
+                State.SelectedChest = chestDropdown:Get()
+            end
         end
-        if refreshDropdownIfChanged("island", islandDropdown, Discovery:GetUniqueNames(Discovery.Islands)) then
-            State.SelectedIsland = islandDropdown:Get()
+        if lastDropCatVers.Drops ~= cv.Drops then
+            lastDropCatVers.Drops = cv.Drops
+            if refreshDropdownIfChanged("drop", dropDropdown, Discovery:GetUniqueNames(Discovery.Drops)) then
+                State.SelectedDrop = dropDropdown:Get()
+            end
         end
-        if refreshDropdownIfChanged("npc", npcDropdown, Discovery:GetUniqueNames(getCombinedNpcs())) then
-            State.SelectedNpc = npcDropdown:Get()
+        if lastDropCatVers.Islands ~= cv.Islands then
+            lastDropCatVers.Islands = cv.Islands
+            if refreshDropdownIfChanged("island", islandDropdown, Discovery:GetUniqueNames(Discovery.Islands)) then
+                State.SelectedIsland = islandDropdown:Get()
+            end
+        end
+        local npcVer = tostring(cv.Npcs or 0) .. ":" .. tostring(#(Discovery.QuestActors or {}))
+        if lastDropCatVers.Npcs ~= npcVer then
+            lastDropCatVers.Npcs = npcVer
+            if refreshDropdownIfChanged("npc", npcDropdown, Discovery:GetUniqueNames(getCombinedNpcs())) then
+                State.SelectedNpc = npcDropdown:Get()
+            end
         end
 
         if uiRefs.UpdateTeleportDestinations then
@@ -43916,15 +45129,19 @@ local function buildUI()
         syncPlayerTables()
         syncDebugTables()
 
-        local summary = ("%dE %dB %dN %dQ %dF %dC"):format(
-            #Discovery.Enemies, #Discovery.Bosses, #Discovery.Npcs, #(Discovery.QuestActors or {}), #Discovery.Fruits, #Discovery.Chests
-        )
-        State.DiscoveryStatusText = summary
-        uiRefs.SetStatus("Discovery", summary, "Success")
-        uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
-        uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
         uiRefs.SyncPlayerUI()
         uiRefs.SyncSystemTelemetry()
+        local uiMs = (os.clock() - tUi0) * 1000
+        Runtime.Perf.LastUiRefreshMs = uiMs
+        if uiMs > (Runtime.Perf.MaxUiRefreshMs or 0) then
+            Runtime.Perf.MaxUiRefreshMs = uiMs
+        end
+    end
+
+    uiRefs.FlushDiscoveryIfDirty = function()
+        if discoveryUiDirty and not Runtime.Destroyed and Window.Open ~= false and not Window.Minimized then
+            uiRefs.UpdateDiscoveryUI()
+        end
     end
 
     uiRefs.BindWeaponWatchers = function()
@@ -44043,16 +45260,29 @@ local function buildUI()
         Priority = Runtime.Priority.LOW,
         Interval = 1.0,
         GetInterval = function()
-            return math.max(tonumber(State.TelemetryInterval) or 1.0, 0.5)
+            local base = math.max(tonumber(State.TelemetryInterval) or 1.0, 0.5)
+            local autoAdjust = not State or State.AutoPerfAdjust ~= false
+            if autoAdjust and Runtime.Perf.PerfState == "CRITICAL" then
+                return math.max(base, 5.0)
+            end
+            local prof = Runtime:GetProfileConfig()
+            return math.max(base, prof.MainIslandSyncSec or 1.0)
         end,
         PauseWhenHidden = true,
-        MobileMultiplier = 1.5,
+        MobileMultiplier = 1.35,
         RunImmediately = false,
         Fn = function()
             if Runtime.Destroyed then
                 return
             end
+            if uiRefs.FlushDiscoveryIfDirty then
+                uiRefs.FlushDiscoveryIfDirty()
+            end
             if Discovery.LastScanAt > 0 then
+                local prof = Runtime:GetProfileConfig()
+                if (prof.EnemyFlushSec or 0) > 0 or (prof.FruitDropFlushSec or 0) > 0 then
+                    Discovery:FlushLowEndQueue(false)
+                end
                 Discovery:UpdateCurrentIsland()
                 uiRefs.SetStatus("Island", State.CurrentIsland or "Unknown")
                 uiRefs.SetStatus("Level", State.PlayerLevel and ("Lv. " .. tostring(State.PlayerLevel)) or "Unverified", State.PlayerLevel and "Success" or "Warning")
@@ -44071,7 +45301,12 @@ local function buildUI()
     Runtime:ScheduleTask("CacheMaintenance", {
         Priority = Runtime.Priority.LOW,
         Interval = 15.0,
+        GetInterval = function()
+            local profName = Runtime:GetActiveProfileName()
+            return profName == "LOW" and 25.0 or (profName == "BALANCED" and 18.0 or 12.0)
+        end,
         PauseWhenHidden = false,
+        CriticalSuspendable = true,
         MobileMultiplier = 1.5,
         RunImmediately = false,
         Fn = function()
