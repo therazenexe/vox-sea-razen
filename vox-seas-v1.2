@@ -34106,6 +34106,7 @@ local VerifyRegistry = {
         StatAllocation = { System = "Stat Remotes", Status = "UNAVAILABLE", Detail = "Melee/Endurance/Sword/Gun/Fruit remote unverified" },
         FruitTracking = { System = "Fruit Tracking", Status = "PARTIALLY VERIFIED", Detail = "Heuristic Workspace Watch" },
         FruitStorage = { System = "Fruit Storage / Gacha", Status = "UNAVAILABLE", Detail = "Store/Gacha remote schema unverified" },
+        ForgeMinigame = { System = "Forge Minigame (Upd 1.0)", Status = "UNAVAILABLE", Detail = "Timing crafting minigame kept manual (destructive risk)" },
         ChestTracking = { System = "Chest Tracking", Status = "PARTIALLY VERIFIED", Detail = "Heuristic Workspace Watch" },
         DropTracking = { System = "Drops & Materials", Status = "PARTIALLY VERIFIED", Detail = "Heuristic Workspace Drop Watch" },
         PlayerProfile = { System = "Player Profile", Status = "PARTIALLY VERIFIED", Detail = "Read-only Backpack/Stats scan" },
@@ -35450,6 +35451,20 @@ local PRESERVED_PREF_FLAGS = {
     Settings_TelemetryInterval = true,
     Settings_AdaptiveThrottle = true,
     Settings_ScanBatch = true,
+    AutoLevel_SmartQuest = true,
+    AutoLevel_AutoRepeat = true,
+    AutoLevel_QuestFallbackMob = true,
+    AutoLevel_QuestMode = true,
+    Combat_Mode = true,
+    Combat_PreferFruitM1 = true,
+    Combat_UsePriority = true,
+    Combat_SkillMinHpPct = true,
+    Combat_AoEThreshold = true,
+    Coord_PriorityMode = true,
+    Farming_UnderwaterGuard = true,
+    Boss_EventEnabled = true,
+    Boss_RoomEnabled = true,
+    Boss_RestrictGuard = true,
     Fruits_NotifySpawn = true,
     Boss_NotifySpawn = true,
 }
@@ -35609,10 +35624,21 @@ local State = {
     CombatTargetMode = "Nearest Valid",
     CombatMaxDistance = 80,
     CombatRequireTarget = true,
+    CombatMode = "Balanced",
+    CombatPreferFruitM1 = true,
+    CombatUsePriority = true,
+    CombatSkillMinHpPct = 15,
+    CombatAoEClusterThreshold = 2,
+    CombatActiveAction = "Idle",
     BossCategoryFilter = "All",
     BossPriority = "Selected Boss",
     BossSafeMode = true,
     BossNotifySpawn = true,
+    BossEventEnabled = true,
+    BossRoomEnabled = true,
+    BossRespectRestrictions = true,
+    CoordPriorityMode = "Boss > Farm > Collect",
+    CoordOwner = "None",
     DebugMode = false,
     UIDensity = "Default",
     UIScale = 1.0,
@@ -35627,6 +35653,11 @@ local State = {
     PlayerBounty = "Unverified",
     PlayerStatPoints = "Unverified",
     PlayerMasteryText = "Unverified",
+    PlayerCarryingItem = false,
+    MarineFortActive = false,
+    BossRoomActive = false,
+    AbyssalBeastActive = false,
+    DivingMaskOwned = false,
     CurrentIsland = "Unknown",
     CurrentIslandName = nil,
     CurrentIslandSource = "None",
@@ -35637,21 +35668,39 @@ local State = {
     QuestStatus = "Unverified",
     QuestActiveName = nil,
     QuestCompletedFlag = false,
+    QuestInfo = {
+        Active = false,
+        Title = nil,
+        Category = "None",
+        TargetMob = nil,
+        Cur = 0,
+        Max = 0,
+        Completed = false,
+        NearlyDone = false,
+        AutoRepeatAvailable = false,
+        Source = "None",
+    },
     DiscoveryStatusText = "Initializing...",
     AutoLevelAutoQuest = true,
+    AutoLevelAutoRepeat = true,
+    AutoLevelSmartQuest = true,
+    AutoLevelQuestMode = "Smart Score",
+    AutoLevelQuestFallbackMob = true,
     AutoLevelMobPreview = false,
-    AutoLevelPriority = "Nearest",
+    AutoLevelPriority = "Smart Score",
     AutoLevelMaxDistance = 1500,
     AutoLevelSafeMode = true,
     AutoLevelStopOnDeath = false,
     AutoLevelAutoResume = true,
     AutoLevelTimeout = 25,
+    AutoLevelRouteReason = "Idle",
     FruitsAutoCollect = false,
     FruitsNotifySpawn = true,
     FruitsHopIfEmpty = false,
     FruitsHopCooldown = 30,
     DropsAutoCollect = false,
     DropsMaxDistance = 1500,
+    UnderwaterSafetyGuard = true,
     TPCategory = "All Discovered Islands",
     TPDestination = nil,
     ServerHopCooldown = 12,
@@ -35670,10 +35719,10 @@ local State = {
 }
 
 -- ============================================================================
--- 5B. Vox Seas Progression Database (Update 0.5 Reference, Lv 0-450)
+-- 5B. Vox Seas Progression Database (Update 0.5 -> Update 1.0 Reference, Lv 0-500)
 -- ============================================================================
 local ProgressionDB = {
-    MaxLevel = 450,
+    MaxLevel = 500,
     Islands = {
         {
             Id = "Solmar",
@@ -35838,27 +35887,27 @@ local ProgressionDB = {
         {
             Id = "Neruvia",
             Island = "Neruvia",
-            Aliases = { "Neruvia" },
+            Aliases = { "Neruvia", "Nerivia" },
             MinLevel = 325,
-            MaxLevel = 370,
+            MaxLevel = 400,
             QuestGiver = "Neruvia Quest Giver",
             QuestGiverAliases = { "Neruvia Quest Giver", "Neruvia Quest" },
-            SpecialNpcs = {},
+            SpecialNpcs = { "Mirror Keeper", "Room Keeper" },
             Mobs = { "Neruvia Legion", "Voidwalker Musket Pirate", "Voidwalker Cutlass Pirate", "Voidwalker Flint Pirate", "Veteran Voidwalker Pirates", "Elite Voidwalker Pirates" },
-            Bosses = { "Tenrai" },
+            Bosses = { "Tenrai", "Giant Automaton" },
             SafeZone = false,
         },
         {
             Id = "MarineFord",
             Island = "Marine Ford / Bastion Reach",
-            Aliases = { "Marine Ford", "Bastion Reach", "Marineford" },
+            Aliases = { "Marine Ford", "Bastion Reach", "Marineford", "Marine Fort" },
             MinLevel = 370,
-            MaxLevel = 415,
+            MaxLevel = 425,
             QuestGiver = "Marine Ford Quest Giver",
             QuestGiverAliases = { "Marine Ford Quest Giver", "Bastion Quest" },
-            SpecialNpcs = {},
+            SpecialNpcs = { "Mirror Keeper" },
             Mobs = { "Bastion Commanders", "Marine Vice Admirals" },
-            Bosses = { "Vice Admiral" },
+            Bosses = { "Vice Admiral", "Commodore Garrick" },
             SafeZone = false,
         },
         {
@@ -35866,18 +35915,41 @@ local ProgressionDB = {
             Island = "Vulcan Island / Ashforge Bastion",
             Aliases = { "Vulcan", "Vulcan Island", "Ashforge Bastion", "Volcano" },
             MinLevel = 415,
-            MaxLevel = 450,
+            MaxLevel = 465,
             QuestGiver = "Volcano Quest Giver",
             QuestGiverAliases = { "Volcano Quest Giver", "Vulcan Quest", "Ashforge Quest" },
-            SpecialNpcs = { "Kael'Vorr" },
+            SpecialNpcs = { "Kael'Vorr", "Mirror Keeper" },
             Mobs = { "Magma Legionnaires" },
             Bosses = { "Admiral Vulkan", "Kaeldros, Eternal Forgemaster", "Kaeldros" },
+            SafeZone = false,
+        },
+        {
+            Id = "Nautila",
+            Island = "Nautila (The Final Chapter)",
+            Aliases = { "Nautila", "Nautila Island", "The Final Chapter", "Final Chapter" },
+            MinLevel = 450,
+            MaxLevel = 500,
+            QuestGiver = "Nautila Quest Giver",
+            QuestGiverAliases = { "Nautila Quest Giver", "Nautila Quest", "Final Chapter Quest" },
+            SpecialNpcs = { "Mirror Keeper", "Room Keeper" },
+            Mobs = { "Nautila Automaton", "Clockwork Automaton", "Sea Automaton", "Nautila Guard", "Nautila Sentinel", "Automaton", "Deep Sentinel" },
+            Bosses = { "Giant Automaton", "Nautila Boss" },
             SafeZone = false,
         },
     },
     WorldBosses = {
         WantedPirates = { "Blaze", "Boom", "Thorn", "Protection", "Weight" },
-        WorldBosses = { { Name = "Sea Beast", Location = "Drowned Fleet" } },
+        WorldBosses = {
+            { Name = "Sea Beast", Location = "Drowned Fleet", MinLevel = 200 },
+            { Name = "Abyssal Beast", Location = "Open Ocean (Neruvia / Volcano / Drowned Fleet)", MinLevel = 325, VoxArmor = true },
+            { Name = "Ancestral Beast", Location = "Deep Ocean / Neruvia Waters", MinLevel = 325, VoxArmor = true },
+        },
+        EventBosses = {
+            { Name = "Commodore Garrick", Location = "Marine Fort (6-Wave Event)", MinLevel = 250 },
+        },
+        RoomBosses = {
+            { Name = "Giant Automaton", Location = "Boss Room (Near Neruvia / Nautila)", MinLevel = 380 },
+        },
         SummonBosses = {
             { Name = "Black Beard", Location = "Dark Arena" },
             { Name = "Wandering Soul", Location = "Shipwreck" },
@@ -35885,46 +35957,47 @@ local ProgressionDB = {
     },
 }
 
--- Reference Catalog: Update 0.5 ("Dawn of Legends") Items, Fruits, Weapons, Styles, Races & Codes
+-- Reference Catalog: Update 0.5 -> Update 1.0 Items, Fruits (M1 Enabled), Weapons, Styles, Races & Codes
 -- External source reference only; never triggers unverified remotes or fabricated paths.
 local VoxSeasDB = {
-    GameVersion = "Update 0.5 (Dawn of Legends)",
+    GameVersion = "Update 1.0 (Nautila & Dawn of Legends)",
     Fruits = {
-        { Name = "Poison",     Rarity = "Mythical",  Logia = false, Notes = "Venom King transform (Mastery 120), AoE puddles" },
-        { Name = "Orbit",      Rarity = "Mythical",  Logia = false, Notes = "Gravity pull + meteors; wiki top PvE fruit" },
-        { Name = "Zen",        Rarity = "Mythical",  Logia = false, Notes = "Legendary/Mythical variance across wiki guides" },
-        { Name = "Eclipse",    Rarity = "Legendary", Logia = false, Notes = "Black-hole crowd control; PvP lockdown" },
-        { Name = "Mirror",     Rarity = "Legendary", Logia = false, Notes = "Epic/Legendary variance; portal mobility & stuns" },
-        { Name = "Shine",      Rarity = "Legendary", Logia = true,  Notes = "Light Logia; fast flight & beam attacks" },
-        { Name = "Frozen",     Rarity = "Legendary", Logia = true,  Notes = "Ice Logia; freezes enemies for combos" },
-        { Name = "Vulcanic",   Rarity = "Epic",      Logia = true,  Notes = "Magma Logia; heavy pool AoE damage" },
-        { Name = "Blaze",      Rarity = "Epic",      Logia = true,  Notes = "Flame Logia; mid-game AoE grinding" },
-        { Name = "Dust",       Rarity = "Epic",      Logia = true,  Notes = "Sand Logia; desert mobility & drain" },
-        { Name = "Divide",     Rarity = "Epic",      Logia = false, Notes = "Common/Epic variance; spatial slash abilities" },
-        { Name = "Haze",       Rarity = "Rare",      Logia = false, Notes = "Smoke utility clouds & traversal" },
-        { Name = "Protection", Rarity = "Rare",      Logia = false, Notes = "Barrier walls, shields & spike traps" },
-        { Name = "Boom",       Rarity = "Rare",      Logia = false, Notes = "Explosive burst AoE skills" },
-        { Name = "Elastic",    Rarity = "Rare",      Logia = false, Notes = "Rubber melee combat & blunt resistance" },
-        { Name = "Weight",     Rarity = "Common",    Logia = false, Notes = "Mass-shifting slams (formerly Kilo)" },
-        { Name = "Thorn",      Rarity = "Common",    Logia = false, Notes = "Common/Rare variance; starter projectiles" },
+        { Name = "Storm",      Rarity = "Mythical",  Logia = true,  HasM1 = true, Notes = "Update 1.0 Lightning Elemental Fruit + Fruit M1s" },
+        { Name = "Poison",     Rarity = "Mythical",  Logia = false, HasM1 = true, Notes = "Venom King transform (Mastery 120), AoE puddles, Fruit M1" },
+        { Name = "Orbit",      Rarity = "Mythical",  Logia = false, HasM1 = true, Notes = "Gravity pull + meteors; Fruit M1s enabled" },
+        { Name = "Zen",        Rarity = "Mythical",  Logia = false, HasM1 = true, Notes = "Mythical/Legendary variance; Fruit M1s enabled" },
+        { Name = "Eclipse",    Rarity = "Legendary", Logia = false, HasM1 = true, Notes = "Black-hole crowd control; Fruit M1s enabled" },
+        { Name = "Mirror",     Rarity = "Legendary", Logia = false, HasM1 = true, Notes = "Portal mobility & stuns; Fruit M1s enabled" },
+        { Name = "Shine",      Rarity = "Legendary", Logia = true,  HasM1 = true, Notes = "Light Logia; beam attacks + Fruit M1" },
+        { Name = "Frozen",     Rarity = "Legendary", Logia = true,  HasM1 = true, Notes = "Ice Logia; freezes enemies + Fruit M1" },
+        { Name = "Vulcanic",   Rarity = "Epic",      Logia = true,  HasM1 = true, Notes = "Magma Logia; heavy pool AoE + Fruit M1" },
+        { Name = "Blaze",      Rarity = "Epic",      Logia = true,  HasM1 = true, Notes = "Flame Logia; mid-game AoE + Fruit M1" },
+        { Name = "Dust",       Rarity = "Epic",      Logia = true,  HasM1 = true, Notes = "Sand Logia; desert drain + Fruit M1" },
+        { Name = "Divide",     Rarity = "Epic",      Logia = false, HasM1 = true, Notes = "Spatial slash abilities + Fruit M1" },
+        { Name = "Haze",       Rarity = "Rare",      Logia = false, HasM1 = true, Notes = "Smoke utility clouds + Fruit M1" },
+        { Name = "Protection", Rarity = "Rare",      Logia = false, HasM1 = true, Notes = "Barrier shields & spikes + Fruit M1" },
+        { Name = "Boom",       Rarity = "Rare",      Logia = false, HasM1 = true, Notes = "Explosive burst AoE + Fruit M1" },
+        { Name = "Elastic",    Rarity = "Rare",      Logia = false, HasM1 = true, Notes = "Rubber combat & Fruit M1" },
+        { Name = "Weight",     Rarity = "Common",    Logia = false, HasM1 = true, Notes = "Mass slams + Fruit M1" },
+        { Name = "Thorn",      Rarity = "Common",    Logia = false, HasM1 = true, Notes = "Starter projectiles + Fruit M1" },
     },
     FruitNpcs = { "Fruit Dealer", "Vox Gacha", "Ronin" },
     SpecialNpcs = {
         "Vox Gacha", "Fruit Dealer", "Ronin", "Blacksmith", "Shipwright",
-        "Banker", "Pawnbroker", "Askard", "Sky Hermit", "Hooded Traveler",
+        "Banker", "Pawnbroker", "Mirror Keeper", "Room Keeper", "Askard", "Sky Hermit", "Hooded Traveler",
         "Mysterious Monk", "Chief Hango", "Crying Girl", "Darius", "Morgana",
         "Luca", "Captain Duran", "Ignacio", "Nalu", "Nael", "Ansel",
         "Storm Keeper", "Kael'Vorr",
     },
     Swords = {
-        "Cutlass", "Katana", "Dual Katana", "Iron Mace", "Trident",
+        "Cutlass", "Katana", "Dual Katana", "Iron Mace", "Iron Maze", "Trident",
         "Soul Cane", "Soul Blade", "Dual Blade", "Shadow Blade", "Jester Scythe",
         "Divine Pole", "Bisento", "Abyssal Blade", "Umbral Fang", "Twin Wind Blade",
-        "Azure Glaive", "Tenrai", "Golden Rapier", "Windbound", "Death Fangs",
-        "Blazebound", "Monarch Daggers",
+        "Azure Glaive", "Tenrai", "Golden Rapier", "Golden Khopesh", "Golden Copes", "Wakagan",
+        "Windbound", "Death Fangs", "Blazebound", "Monarch Daggers",
     },
     Guns = { "Flintlock", "Musket", "Magma Launcher", "CyBurst Seven", "Slingshot" },
-    FightingStyles = { "Hand-to-Hand", "Combat", "Fire Phantom Kick", "Ryusui Ken", "Raijin Kenpo", "Fishman Karate" },
+    FightingStyles = { "Hand-to-Hand", "Combat", "Cursed Gauntlets", "Fire Phantom Kick", "Dark Step", "Black Leg", "Ryusui Ken", "Raijin Kenpo", "Electric Claw", "Fishman Karate", "Water Kung Fu" },
     Races = { "Manborn", "Human", "Tideborn", "Shark", "Beastborn", "Mink", "Angelborn", "Angel", "Wyrmborn", "Dragon" },
     StatScaling = {
         { Stat = "Melee",     Gain = "+0.3 Melee / Fighting Style dmg per point" },
@@ -36013,6 +36086,12 @@ end
 for _, wb in ipairs(ProgressionDB.WorldBosses.WorldBosses or {}) do
     indexKnownName(KNOWN_BOSS_NAMES, wb.Name)
 end
+for _, eb in ipairs(ProgressionDB.WorldBosses.EventBosses or {}) do
+    indexKnownName(KNOWN_BOSS_NAMES, eb.Name)
+end
+for _, rb in ipairs(ProgressionDB.WorldBosses.RoomBosses or {}) do
+    indexKnownName(KNOWN_BOSS_NAMES, rb.Name)
+end
 for _, sb in ipairs(ProgressionDB.WorldBosses.SummonBosses or {}) do
     indexKnownName(KNOWN_BOSS_NAMES, sb.Name)
 end
@@ -36091,6 +36170,9 @@ function ProgressionDB:EvaluateRuntime(discovery, forceEval)
         return
     end
     self._lastEvalVersion = curVer
+    local activeQTitle = State and State.QuestInfo and State.QuestInfo.Active and State.QuestInfo.Title or nil
+    local activeQTarget = State and State.QuestInfo and State.QuestInfo.TargetMob or nil
+
     for _, stage in ipairs(self.Islands) do
         local matchedIsland = nil
         for _, isl in ipairs(discovery.Islands) do
@@ -36102,11 +36184,16 @@ function ProgressionDB:EvaluateRuntime(discovery, forceEval)
         stage.MatchedIsland = matchedIsland
 
         local matchedQuestNpc = nil
+        local questPrompt = nil
         if stage.QuestGiver then
             for _, pool in ipairs({ discovery.QuestActors or {}, discovery.Npcs or {} }) do
                 for _, npc in ipairs(pool) do
                     if self.NameMatches(npc.Name, stage.QuestGiverAliases) then
                         matchedQuestNpc = npc
+                        if npc.Instance and npc.Instance.Parent then
+                            questPrompt = npc.Instance:FindFirstChildWhichIsA("ProximityPrompt", true)
+                                or npc.Instance:FindFirstChildWhichIsA("ClickDetector", true)
+                        end
                         break
                     end
                 end
@@ -36116,6 +36203,7 @@ function ProgressionDB:EvaluateRuntime(discovery, forceEval)
             end
         end
         stage.MatchedQuestGiver = matchedQuestNpc
+        stage.QuestGiverPrompt = questPrompt
 
         local mobCount = 0
         for _, mob in ipairs(discovery.Enemies) do
@@ -36125,9 +36213,17 @@ function ProgressionDB:EvaluateRuntime(discovery, forceEval)
         end
         stage.MatchedMobCount = mobCount
 
+        local activeMatchesStage = false
+        if activeQTarget and #stage.Mobs > 0 and self.NameMatches(activeQTarget, stage.Mobs) then
+            activeMatchesStage = true
+        elseif activeQTitle and self.NameMatches(activeQTitle, stage.Aliases) then
+            activeMatchesStage = true
+        end
+        stage.QuestVerified = (questPrompt ~= nil and questPrompt.Parent ~= nil) or activeMatchesStage
+
         if matchedIsland and (mobCount > 0 or stage.SafeZone or matchedQuestNpc) then
             stage.DiscoveryStatus = "FOUND"
-            stage.VerificationStatus = "PARTIALLY VERIFIED"
+            stage.VerificationStatus = stage.QuestVerified and "PARTIALLY VERIFIED" or "PARTIALLY VERIFIED"
         elseif matchedIsland or mobCount > 0 or matchedQuestNpc then
             stage.DiscoveryStatus = "PARTIAL"
             stage.VerificationStatus = "PARTIALLY VERIFIED"
@@ -36136,6 +36232,78 @@ function ProgressionDB:EvaluateRuntime(discovery, forceEval)
             stage.VerificationStatus = "UNVERIFIED"
         end
     end
+end
+
+function ProgressionDB:SelectBestStage(playerLevel, rootPos, discovery, curStage)
+    if type(playerLevel) ~= "number" then
+        return self:GetStageForLevel(playerLevel), "Unverified Level"
+    end
+    local lvl = math.clamp(math.floor(playerLevel), 0, self.MaxLevel)
+    local qInfo = State and State.QuestInfo or {}
+    local questMode = State and State.AutoLevelQuestMode or "Smart Score"
+
+    -- Preserve active quest stage if nearly done (>=50%) or active target matches live enemies
+    if qInfo.Active and not qInfo.Completed and qInfo.TargetMob then
+        for _, st in ipairs(self.Islands) do
+            if not st.SafeZone and st.MinLevel >= 0 and lvl >= st.MinLevel then
+                if self.NameMatches(qInfo.TargetMob, st.Mobs) or (qInfo.Title and self.NameMatches(qInfo.Title, st.Aliases)) then
+                    if (st.MatchedMobCount or 0) > 0 or qInfo.NearlyDone then
+                        return st, ("Continuing Active Quest (%d/%d)"):format(qInfo.Cur or 0, qInfo.Max or 0)
+                    end
+                end
+            end
+        end
+    end
+
+    if questMode == "Story / Level" then
+        return self:GetStageForLevel(lvl), ("Level Bracket Lv %d"):format(lvl)
+    end
+
+    local bestStage, bestScore, bestReason = nil, -1e9, "Level Bracket"
+    for _, st in ipairs(self.Islands) do
+        if not st.SafeZone and st.MinLevel >= 0 and lvl >= st.MinLevel then
+            local score = 0
+            local reasonParts = {}
+            local mobs = st.MatchedMobCount or 0
+            if lvl >= st.MinLevel and lvl < st.MaxLevel then
+                score += 220
+                table.insert(reasonParts, "IdealLv")
+            elseif lvl >= st.MaxLevel then
+                local gap = lvl - st.MaxLevel
+                score += math.max(150 - gap * 0.65, 25)
+                if st.MaxLevel >= 450 then
+                    score += 80 -- Endgame ceiling overlap (Neruvia/Vulcan/Nautila)
+                end
+            end
+
+            if mobs > 0 then
+                score += 120 + math.min(mobs * 6, 48)
+                table.insert(reasonParts, mobs .. "Mobs")
+            elseif st.MatchedIsland then
+                score -= 180 -- Discovered island has 0 alive mobs right now
+            else
+                score -= 360 -- Island not streamed or not discovered in Workspace
+            end
+
+            if st.MatchedQuestGiver then
+                score += (st.QuestGiverPrompt and 55 or 20)
+            end
+            if curStage == st then
+                score += 28 -- Stage stickiness avoids unnecessary island hopping
+            end
+            if rootPos and st.MatchedIsland and st.MatchedIsland.CFrame then
+                local travelDist = (st.MatchedIsland.CFrame.Position - rootPos).Magnitude
+                score -= math.min(travelDist * 0.015, 65)
+            end
+
+            if score > bestScore then
+                bestScore = score
+                bestStage = st
+                bestReason = ("%s [%s]"):format(st.Island, table.concat(reasonParts, "+"))
+            end
+        end
+    end
+    return bestStage or self:GetStageForLevel(lvl), bestReason
 end
 
 function ProgressionDB.ClearNormCache()
@@ -36187,6 +36355,53 @@ function CharacterUtil.GetHumanoid(char)
     return char:FindFirstChildOfClass("Humanoid")
 end
 
+function CharacterUtil.ReadRestrictions()
+    local carrying = false
+    local inCombat = false
+    local bossRoom = false
+    local checkAttrs = function(obj)
+        if not obj then
+            return
+        end
+        for _, key in ipairs({ "Carrying", "CarryingChest", "CarryingCargo", "CarriedObject", "HasChest", "CarryingTreasure" }) do
+            local v = obj:GetAttribute(key)
+            if v == true or (type(v) == "string" and v ~= "") then
+                carrying = true
+            end
+        end
+        for _, key in ipairs({ "InCombat", "CombatTag", "PvPCombat", "Combat" }) do
+            local v = obj:GetAttribute(key)
+            if v == true or (type(v) == "number" and v > 0) then
+                inCombat = true
+            end
+        end
+        local br = obj:GetAttribute("InBossRoom") or obj:GetAttribute("BossRoom")
+        if br == true or (type(br) == "string" and br ~= "") then
+            bossRoom = true
+        end
+    end
+    local char = CharacterUtil.GetCharacter()
+    checkAttrs(LocalPlayer)
+    checkAttrs(char)
+    if char then
+        local tool = char:FindFirstChildOfClass("Tool")
+        if tool and (string.find(string.lower(tool.Name), "chest", 1, true) or string.find(string.lower(tool.Name), "cargo", 1, true)) then
+            carrying = true
+        end
+    end
+    if State then
+        State.PlayerCarryingItem = carrying
+        if bossRoom then
+            State.BossRoomActive = true
+        end
+    end
+    return {
+        Carrying = carrying,
+        InCombat = inCombat,
+        BossRoom = bossRoom,
+    }
+end
+
 function CharacterUtil.GetInstancePosition(inst)
     if typeof(inst) ~= "Instance" or not inst.Parent then
         return nil
@@ -36228,6 +36443,7 @@ function CharacterUtil.GetInstanceCFrame(inst)
 end
 
 local Movement = {
+    Phase = "Idle",
     _activeTween = nil,
     _token = 0,
     _owner = nil,
@@ -36237,6 +36453,8 @@ local Movement = {
     _cachedChar = nil,
     _cachedParts = {},
     _origCollide = setmetatable({}, { __mode = "k" }),
+    _stallCheckAt = 0,
+    _stallLastPos = nil,
 }
 
 function Movement:_getCharParts(char)
@@ -36279,11 +36497,74 @@ function Movement:Cancel()
     self._dest = nil
     self._deadline = 0
     self._onArrived = nil
+    self._stallCheckAt = 0
+    self._stallLastPos = nil
+    self.Phase = "Idle"
     if self._activeTween then
         pcall(self._activeTween.Cancel, self._activeTween)
         self._activeTween = nil
     end
     Runtime:ClearBucket("MovementTween")
+end
+
+function Movement:DriveCombatPosition(ownerTag, targetEntry, speed, opts)
+    opts = opts or {}
+    if not targetEntry or not targetEntry.Root or not targetEntry.Root.Parent then
+        if self._owner == ownerTag then
+            self:Cancel()
+        end
+        return "NoTarget"
+    end
+    local root = CharacterUtil.GetRoot()
+    local hum = CharacterUtil.GetHumanoid()
+    if not root or not hum or hum.Health <= 0 then
+        if self._owner == ownerTag then
+            self:Cancel()
+        end
+        return "NoChar"
+    end
+
+    local safeY = opts.SafeY
+    local safeZ = opts.SafeZ or 4
+    local approachCf
+    if safeY then
+        approachCf = targetEntry.Root.CFrame * CFrame.new(0, math.max(State.ApproachOffset.Y, safeY), safeZ)
+    else
+        approachCf = targetEntry.Root.CFrame * (opts.OffsetCf or CFrame.new(State.ApproachOffset))
+    end
+    local attackRange = math.max(opts.AttackRange or 12, 5)
+    local holdRange = math.max(opts.HoldRange or (attackRange + 5), attackRange + 2)
+    local now = os.clock()
+    local distToSpot = (root.Position - approachCf.Position).Magnitude
+
+    if distToSpot <= attackRange then
+        if self._owner == ownerTag and self._activeTween then
+            self:Cancel()
+        end
+        self._owner = ownerTag
+        self.Phase = "HoldingPosition"
+        return "InRange"
+    end
+
+    -- Anti-stall recovery: if tween made < 2 studs progress over 2.8s, reset cleanly
+    if self._activeTween and self._owner == ownerTag then
+        if not self._stallLastPos or (now - (self._stallCheckAt or 0)) >= 2.8 then
+            if self._stallLastPos and (root.Position - self._stallLastPos).Magnitude < 2.0 and distToSpot > holdRange then
+                self:Cancel()
+                self.Phase = "Recovering"
+                return "Stalled"
+            end
+            self._stallCheckAt = now
+            self._stallLastPos = root.Position
+        end
+    end
+
+    self.Phase = distToSpot <= holdRange and "InAttackRange" or "Approaching"
+    return self:DriveTween(ownerTag, approachCf, speed, {
+        ArrivalDist = math.max(opts.ArrivalDist or 6, 4),
+        MaxDrift = opts.MaxDrift or 10,
+        OnArrived = opts.OnArrived,
+    })
 end
 
 function Movement:_bindTweenPhysics(myToken, parts, deadline, autoCancelOnExpire)
@@ -37248,62 +37529,153 @@ function Discovery:UpdateCurrentIsland(forceCheck)
 end
 
 function Discovery:RefreshQuestStatus(force)
-    -- Strictly read-only inspection; throttled to avoid repeated synchronous descendant scans
+    -- Strictly read-only multi-signal inspection (LocalPlayer Quest folders + PlayerGui Quest frame)
     local now = os.clock()
     if not force and (now - (self._lastQuestReadAt or 0)) < 1.5 then
         return State.QuestActiveName
     end
     self._lastQuestReadAt = now
 
-    local questFound = nil
+    local qTitle, qCat, qMob = nil, "None", nil
+    local qCur, qMax = 0, 0
+    local qCompleted = false
+    local autoRepeatAvail = false
+    local qSource = "None"
+
     for _, folderName in ipairs({ "Quest", "Quests", "ActiveQuest", "QuestData", "Data" }) do
         local container = LocalPlayer:FindFirstChild(folderName)
         if container then
             local checked = 0
             for _, child in ipairs(container:GetDescendants()) do
                 checked += 1
-                if checked > 120 then
+                if checked > 150 then
                     break
                 end
-                if child:IsA("StringValue") and hasKeyword(child.Name, { "quest", "target", "mob" }) and child.Value ~= "" then
-                    questFound = child.Name .. ": " .. child.Value
-                    break
+                if child:IsA("StringValue") and child.Value ~= "" then
+                    local lowN = string.lower(child.Name)
+                    if string.find(lowN, "mob", 1, true) or string.find(lowN, "target", 1, true) or string.find(lowN, "enemy", 1, true) then
+                        qMob = child.Value
+                        qSource = folderName
+                    elseif string.find(lowN, "quest", 1, true) or string.find(lowN, "title", 1, true) or string.find(lowN, "name", 1, true) then
+                        qTitle = qTitle or child.Value
+                        qSource = folderName
+                    elseif string.find(lowN, "type", 1, true) or string.find(lowN, "cat", 1, true) then
+                        qCat = child.Value
+                    end
+                elseif (child:IsA("IntValue") or child:IsA("NumberValue")) then
+                    local lowN = string.lower(child.Name)
+                    if string.find(lowN, "cur", 1, true) or string.find(lowN, "prog", 1, true) or string.find(lowN, "kill", 1, true) or string.find(lowN, "count", 1, true) then
+                        qCur = math.max(qCur, tonumber(child.Value) or 0)
+                    elseif string.find(lowN, "max", 1, true) or string.find(lowN, "req", 1, true) or string.find(lowN, "goal", 1, true) then
+                        qMax = math.max(qMax, tonumber(child.Value) or 0)
+                    end
+                elseif child:IsA("BoolValue") and string.find(string.lower(child.Name), "repeat", 1, true) then
+                    autoRepeatAvail = true
                 end
             end
         end
-        if questFound then
+        if qTitle or qMob then
             break
         end
     end
 
-    if not questFound then
-        local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if pgui then
-            for _, gui in ipairs(pgui:GetChildren()) do
-                if gui:IsA("ScreenGui") and gui.Enabled and hasKeyword(gui.Name, { "quest" }) then
-                    local checked = 0
-                    for _, desc in ipairs(gui:GetDescendants()) do
-                        checked += 1
-                        if checked > 120 then
-                            break
+    local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pgui then
+        for _, gui in ipairs(pgui:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Enabled and hasKeyword(gui.Name, { "quest", "hud", "main" }) then
+                local checked = 0
+                local labels = {}
+                for _, desc in ipairs(gui:GetDescendants()) do
+                    checked += 1
+                    if checked > 220 then
+                        break
+                    end
+                    if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible then
+                        local txt = tostring(desc.Text or ""):match("^%s*(.-)%s*$") or ""
+                        if #txt >= 2 and #txt <= 96 then
+                            local lowT = string.lower(txt)
+                            if string.find(lowT, "auto repeat", 1, true) or string.find(lowT, "repeat quest", 1, true) then
+                                autoRepeatAvail = true
+                            end
+                            local isQuestGui = hasKeyword(gui.Name, { "quest" }) or (desc.Parent and hasKeyword(desc.Parent.Name, { "quest" }))
+                            if isQuestGui then
+                                table.insert(labels, txt)
+                                local cStr, mStr = txt:match("(%d+)%s*/%s*(%d+)")
+                                if cStr and mStr then
+                                    qCur = tonumber(cStr) or qCur
+                                    qMax = tonumber(mStr) or qMax
+                                    qSource = gui.Name
+                                end
+                                if string.find(lowT, "story", 1, true) then
+                                    qCat = "Story"
+                                elseif string.find(lowT, "wanted", 1, true) or string.find(lowT, "bounty", 1, true) then
+                                    qCat = "Wanted"
+                                elseif string.find(lowT, "secondary", 1, true) then
+                                    qCat = "Secondary"
+                                elseif string.find(lowT, "grind", 1, true) or string.find(lowT, "repeat", 1, true) then
+                                    qCat = "Grinding"
+                                end
+                                if string.find(lowT, "completed", 1, true) or string.find(lowT, "turn in", 1, true) then
+                                    qCompleted = true
+                                end
+                                local defeatMob = txt:match("[Dd]efeat%s+%d*%s*([A-Za-z' -]+)") or txt:match("[Kk]ill%s+%d*%s*([A-Za-z' -]+)")
+                                if defeatMob and #defeatMob >= 3 then
+                                    qMob = defeatMob:gsub("%s*%b()", ""):match("^%s*(.-)%s*$")
+                                end
+                            end
                         end
-                        if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 2 and #desc.Text <= 80 then
-                            questFound = desc.Text
+                    end
+                end
+                if not qTitle and #labels > 0 then
+                    for _, ltxt in ipairs(labels) do
+                        local lt = string.lower(ltxt)
+                        if lt ~= "quests" and lt ~= "quest" and lt ~= "story" and lt ~= "secondary" and lt ~= "grinding" and not lt:match("^%d+%s*/%s*%d+$") then
+                            qTitle = ltxt
+                            qSource = gui.Name
                             break
                         end
                     end
                 end
-                if questFound then
+                if qTitle or qMob or qMax > 0 then
                     break
                 end
             end
         end
     end
 
-    if questFound then
-        State.QuestActiveName = questFound
-        State.QuestStatus = questFound
-        VerifyRegistry:Set("QuestSystem", "PARTIALLY VERIFIED", "Read-only detected: " .. questFound)
+    if qMax > 0 and qCur >= qMax then
+        qCompleted = true
+    end
+    local hasActive = (qTitle ~= nil or qMob ~= nil or qMax > 0)
+    local nearlyDone = hasActive and not qCompleted and qMax > 0 and (qCur / qMax) >= 0.5
+    local summary = nil
+    if hasActive then
+        local head = qMob or qTitle or "Active Quest"
+        if qMax > 0 then
+            summary = ("%s (%d/%d)%s"):format(head, qCur, qMax, qCompleted and " [DONE]" or "")
+        else
+            summary = head
+        end
+    end
+
+    State.QuestInfo = {
+        Active = hasActive,
+        Title = qTitle,
+        Category = qCat,
+        TargetMob = qMob,
+        Cur = qCur,
+        Max = qMax,
+        Completed = qCompleted,
+        NearlyDone = nearlyDone,
+        AutoRepeatAvailable = autoRepeatAvail,
+        Source = qSource,
+    }
+    State.QuestCompletedFlag = qCompleted
+
+    if summary then
+        State.QuestActiveName = summary
+        State.QuestStatus = summary
+        VerifyRegistry:Set("QuestSystem", "PARTIALLY VERIFIED", "Read-only detected (" .. qSource .. "): " .. summary)
     else
         State.QuestActiveName = nil
         State.QuestStatus = "Unverified (No Quest Data)"
@@ -37384,28 +37756,45 @@ function Discovery:RefreshPlayerProfile()
         end
     end
 
-    -- Read-only Character & Backpack Equipment + Mastery inspection
+    -- Read-only Character & Backpack Equipment + Mastery + Diving Mask inspection
     table.clear(self.InventoryItems)
+    self.ToolCatalog = self.ToolCatalog or {}
+    table.clear(self.ToolCatalog)
+    local hasDivingMask = false
     local masteryParts = {}
     local function inspectToolContainer(container, locationLabel)
         if not container then
             return
         end
         for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Tool") or child:IsA("Accessory") then
+                local lowName = string.lower(child.Name)
+                if string.find(lowName, "diving mask", 1, true) or string.find(lowName, "diving", 1, true) then
+                    hasDivingMask = true
+                end
+            end
             if child:IsA("Tool") then
                 local category = "Tool / Other"
+                local baseClass = "Tool"
+                local matchedFruit = nil
                 if ProgressionDB.NameMatches(child.Name, VoxSeasDB.Swords) then
                     category = "Sword"
+                    baseClass = "Sword"
                 elseif ProgressionDB.NameMatches(child.Name, VoxSeasDB.Guns) then
                     category = "Gun"
+                    baseClass = "Gun"
                 elseif ProgressionDB.NameMatches(child.Name, VoxSeasDB.FightingStyles) then
                     category = "Fighting Style"
+                    baseClass = "FightingStyle"
                 elseif hasKeyword(child.Name, FRUIT_KEYWORDS) then
                     category = "Vox Fruit"
+                    baseClass = "Fruit"
                 else
                     for _, fInfo in ipairs(VoxSeasDB.Fruits) do
                         if ProgressionDB.NameMatches(child.Name, { fInfo.Name }) then
                             category = "Vox Fruit (" .. fInfo.Rarity .. ")"
+                            baseClass = "Fruit"
+                            matchedFruit = fInfo
                             break
                         end
                     end
@@ -37420,10 +37809,20 @@ function Discovery:RefreshPlayerProfile()
                         end
                     end
                 end
+                local masteryNum = tonumber(masteryVal)
                 local mastStr = masteryVal ~= nil and tostring(masteryVal) or "Unverified"
                 if masteryVal ~= nil then
                     table.insert(masteryParts, child.Name .. ":" .. mastStr)
                 end
+                self.ToolCatalog[child.Name] = {
+                    Name = child.Name,
+                    Class = baseClass,
+                    Category = category,
+                    Mastery = masteryNum,
+                    HasM1 = (baseClass ~= "Gun") or true,
+                    OptimalRange = baseClass == "Gun" and 36 or (baseClass == "Fruit" and 18 or 12),
+                    FruitData = matchedFruit,
+                }
                 table.insert(self.InventoryItems, {
                     Item = child.Name,
                     Category = category,
@@ -37435,6 +37834,8 @@ function Discovery:RefreshPlayerProfile()
     end
     inspectToolContainer(CharacterUtil.GetCharacter(), "Equipped")
     inspectToolContainer(LocalPlayer:FindFirstChildOfClass("Backpack") or LocalPlayer:FindFirstChild("Backpack"), "Backpack")
+    State.DivingMaskOwned = hasDivingMask
+    CharacterUtil.ReadRestrictions()
     State.PlayerMasteryText = #masteryParts > 0 and table.concat(masteryParts, ", ") or "Unverified (No Tool Mastery Attribute)"
 
     VerifyRegistry:Set(
@@ -38364,6 +38765,30 @@ function Discovery:ScanWorkspace(includeRemotes, forceRestart)
         self:RefreshQuestStatus(true)
         self:UpdateCurrentIsland()
         ProgressionDB:EvaluateRuntime(self)
+
+        -- Update live Update 0.5 / 1.0 world encounter flags from committed discoveries
+        local mfActive, brActive, abActive = false, false, false
+        for _, b in ipairs(nextBosses) do
+            local bn = string.lower(b.Name)
+            if string.find(bn, "garrick", 1, true) then
+                mfActive = true
+            elseif string.find(bn, "automaton", 1, true) then
+                brActive = true
+            elseif string.find(bn, "abyssal", 1, true) or string.find(bn, "ancestral", 1, true) or string.find(bn, "sea beast", 1, true) then
+                abActive = true
+            end
+        end
+        for _, isl in ipairs(nextIslands) do
+            local iname = string.lower(isl.Name)
+            if string.find(iname, "marine fort", 1, true) then
+                mfActive = true
+            elseif string.find(iname, "boss room", 1, true) then
+                brActive = true
+            end
+        end
+        State.MarineFortActive = mfActive
+        State.BossRoomActive = brActive
+        State.AbyssalBeastActive = abActive
         VerifyRegistry:Set("FruitTracking", "PARTIALLY VERIFIED", ("%d interactive fruit(s), %d decor filtered"):format(#nextFruits, decorFruits))
         VerifyRegistry:Set("ChestTracking", "PARTIALLY VERIFIED", ("%d chest(s), %d quest crate(s) filtered"):format(#nextChests, #nextQuestCrates))
         VerifyRegistry:Set("DropTracking", "PARTIALLY VERIFIED", #nextDrops .. " collectible drop(s) tracked")
@@ -39687,6 +40112,183 @@ local function faceTargetIfNeeded(root, lookPos)
     end
 end
 
+-- ============================================================================
+-- 8C-0. Shared Feature Coordinator & Smart Target Selector (v3.0 Overhaul)
+-- ============================================================================
+local FeatureCoordinator = {
+    ActiveOwner = "None",
+    ActivePriority = 0,
+    LastClaimAt = 0,
+}
+
+function FeatureCoordinator:GetMovementPriority(featureId, hasLiveTarget)
+    local mode = State and State.CoordPriorityMode or "Boss > Farm > Collect"
+    if featureId == "SafeEvade" then
+        return 100
+    elseif featureId == "AutoBoss" then
+        return hasLiveTarget and 80 or 10
+    elseif featureId == "AutoLevel" then
+        return hasLiveTarget and 60 or 12
+    elseif featureId == "AutoApproachEnemy" then
+        return hasLiveTarget and 45 or 8
+    elseif featureId == "AutoCollectFruits" then
+        if mode == "Fruit > Boss > Farm" and hasLiveTarget then
+            return 90
+        elseif mode == "Collectors Pause Combat" and hasLiveTarget then
+            return 75
+        end
+        return hasLiveTarget and 30 or 0
+    elseif featureId == "AutoCollectDrops" then
+        return (mode == "Collectors Pause Combat" and hasLiveTarget) and 70 or (hasLiveTarget and 25 or 0)
+    elseif featureId == "AutoCollectChests" then
+        return (mode == "Collectors Pause Combat" and hasLiveTarget) and 68 or (hasLiveTarget and 20 or 0)
+    end
+    return 10
+end
+
+function FeatureCoordinator:CanUseMovement(featureId, hasLiveTarget)
+    if Runtime.Destroyed or not Runtime:IsEnabled(featureId) then
+        return false
+    end
+    local myPrio = self:GetMovementPriority(featureId, hasLiveTarget)
+    local curOwner = Movement._owner
+    if curOwner == nil or curOwner == featureId or not Runtime:IsEnabled(curOwner) then
+        if hasLiveTarget then
+            self.ActiveOwner = featureId
+            self.ActivePriority = myPrio
+            self.LastClaimAt = os.clock()
+            if State then State.CoordOwner = featureId end
+        end
+        return true
+    end
+    local curHasTarget = true
+    if curOwner == "AutoBoss" then
+        curHasTarget = BossManager and BossManager.CurrentTarget ~= nil
+    elseif curOwner == "AutoLevel" then
+        curHasTarget = AutoLevelEngine and AutoLevelEngine.CurrentMob ~= nil
+    end
+    local curPrio = self:GetMovementPriority(curOwner, curHasTarget)
+    if myPrio >= curPrio or (os.clock() - (self.LastClaimAt or 0)) > 6.0 then
+        self.ActiveOwner = featureId
+        self.ActivePriority = myPrio
+        self.LastClaimAt = os.clock()
+        if State then State.CoordOwner = featureId end
+        return true
+    end
+    return false
+end
+
+function FeatureCoordinator:Release(featureId)
+    if self.ActiveOwner == featureId then
+        self.ActiveOwner = "None"
+        self.ActivePriority = 0
+        if State then State.CoordOwner = "None" end
+    end
+end
+
+local TargetSelector = {
+    _locks = {},
+}
+
+function TargetSelector.IsTargetValid(entry)
+    return entry
+        and entry.Model
+        and entry.Model.Parent ~= nil
+        and entry.Root
+        and entry.Root.Parent ~= nil
+        and entry.Humanoid
+        and entry.Humanoid.Parent ~= nil
+        and entry.Humanoid.Health > 0
+        and entry.Model:FindFirstChildOfClass("ForceField") == nil
+end
+
+function TargetSelector:CountNearbyMobs(originPos, radius)
+    if not originPos then
+        return 0
+    end
+    local count = 0
+    local r = radius or 24
+    for _, entry in ipairs(Discovery.Enemies) do
+        if entry.Root and entry.Root.Parent and entry.Humanoid and entry.Humanoid.Health > 0 then
+            if (entry.Root.Position - originPos).Magnitude <= r then
+                count += 1
+                if count >= 6 then
+                    break
+                end
+            end
+        end
+    end
+    return count
+end
+
+function TargetSelector:SelectFromPool(featureId, pool, rootPos, opts)
+    opts = opts or {}
+    if not rootPos or not pool or #pool == 0 then
+        return nil, nil
+    end
+    local maxDist = math.max(opts.MaxDistance or 1500, 10)
+    local mode = opts.Mode or "Smart Score"
+    local questTarget = opts.QuestTarget
+    local nameFilterList = opts.NameFilterList
+    local exactName = opts.ExactName
+    local now = os.clock()
+    local prevLock = self._locks[featureId]
+    local lockedTarget = (prevLock and (now - prevLock.At) < (opts.HysteresisSec or 1.8) and self.IsTargetValid(prevLock.Target)) and prevLock.Target or nil
+
+    local bestEntry, bestScore, bestDist = nil, -1e9, nil
+    for _, entry in ipairs(pool) do
+        if self.IsTargetValid(entry) then
+            local nameOk = true
+            if exactName and exactName ~= "" then
+                nameOk = entry.Name == exactName
+            elseif nameFilterList and #nameFilterList > 0 then
+                nameOk = ProgressionDB.NameMatches(entry.Name, nameFilterList)
+            end
+            if nameOk then
+                local dist = (entry.Root.Position - rootPos).Magnitude
+                if dist <= maxDist then
+                    local score
+                    if mode == "Nearest" or mode == "Nearest Valid" then
+                        score = -dist
+                    elseif mode == "Lowest HP" then
+                        score = -(tonumber(entry.Humanoid.Health) or 0) - dist * 0.05
+                    elseif mode == "Highest HP" then
+                        score = (tonumber(entry.Humanoid.Health) or 0) - dist * 0.05
+                    else
+                        -- Multi-factor Smart Score (quest relevance, finish-off %, cluster density, distance, hysteresis)
+                        local maxHp = math.max(tonumber(entry.Humanoid.MaxHealth) or 1, 1)
+                        local hpFrac = math.clamp((tonumber(entry.Humanoid.Health) or 0) / maxHp, 0, 1)
+                        score = -dist * 0.14 + (1.0 - hpFrac) * 32
+                        if questTarget and ProgressionDB.NameMatches(entry.Name, { questTarget }) then
+                            score += 140
+                        end
+                        if opts.ClusterBonus and opts.ClusterBonus > 0 then
+                            local nearby = self:CountNearbyMobs(entry.Root.Position, 20)
+                            if nearby > 1 then
+                                score += math.min(nearby - 1, 3) * opts.ClusterBonus
+                            end
+                        end
+                    end
+                    if lockedTarget == entry then
+                        score += (opts.LockBonus or 45)
+                    end
+                    if score > bestScore then
+                        bestScore = score
+                        bestEntry = entry
+                        bestDist = dist
+                    end
+                end
+            end
+        end
+    end
+    if bestEntry then
+        self._locks[featureId] = { Target = bestEntry, At = now }
+    else
+        self._locks[featureId] = nil
+    end
+    return bestEntry, bestDist
+end
+
 local AutoLevelEngine = {
     State = AUTO_LEVEL_STATES.STOPPED,
     Reason = "Disabled",
@@ -39758,25 +40360,32 @@ function AutoLevelEngine:FindValidMob(stage)
     if not root then
         return nil
     end
-    local maxDist = math.max(State.AutoLevelMaxDistance or 1500, 50)
-    local priority = State.AutoLevelPriority or "Nearest"
-    local bestEntry, bestScore = nil, math.huge
-
-    for _, entry in ipairs(Discovery.Enemies) do
-        if entry.Model.Parent and entry.Root.Parent and entry.Humanoid.Health > 0 then
-            if ProgressionDB.NameMatches(entry.Name, stage.Mobs) then
-                local dist = (entry.Root.Position - root.Position).Magnitude
-                if dist <= maxDist then
-                    local score = (priority == "Lowest HP") and entry.Humanoid.Health or dist
-                    if score < bestScore then
-                        bestScore = score
-                        bestEntry = entry
-                    end
-                end
-            end
+    local qInfo = State.QuestInfo or {}
+    local questTarget = (qInfo.Active and qInfo.TargetMob) or nil
+    local allowClusterBonus = (State.CombatMode == "Fruit Main" or State.CombatUsePriority ~= false)
+    local mob = TargetSelector:SelectFromPool("AutoLevel", Discovery.Enemies, root.Position, {
+        MaxDistance = State.AutoLevelMaxDistance or 1500,
+        Mode = State.AutoLevelPriority or "Smart Score",
+        QuestTarget = questTarget,
+        NameFilterList = stage.Mobs,
+        ClusterBonus = allowClusterBonus and 18 or 0,
+        LockBonus = 45,
+        HysteresisSec = 1.8,
+    })
+    if not mob and stage.MatchedIsland and stage.MatchedIsland.CFrame then
+        -- Fallback for newly added Update 1.0 mobs near matched stage island
+        local nearIslandMob = TargetSelector:SelectFromPool("AutoLevel", Discovery.Enemies, stage.MatchedIsland.CFrame.Position, {
+            MaxDistance = 850,
+            Mode = "Nearest",
+            QuestTarget = questTarget,
+            LockBonus = 45,
+            HysteresisSec = 1.8,
+        })
+        if nearIslandMob and (nearIslandMob.Root.Position - root.Position).Magnitude <= math.max(State.AutoLevelMaxDistance or 1500, 1200) then
+            mob = nearIslandMob
         end
     end
-    return bestEntry
+    return mob
 end
 
 function AutoLevelEngine:IsTimedOut()
@@ -39789,11 +40398,17 @@ function AutoLevelEngine:Stop(reason)
     self._pendingLevelUp = nil
     self._deadPaused = false
     self._recoveryUntil = nil
+    self._lastQuestAttemptAt = 0
     self.CurrentMob = nil
     self.RetryCount = 0
+    TargetSelector._locks["AutoLevel"] = nil
+    FeatureCoordinator:Release("AutoLevel")
     Runtime:UnscheduleTask("AutoLevel", false)
     Runtime:ClearBucket("AutoLevel")
-    Movement:Cancel()
+    if Movement._owner == "AutoLevel" or Movement._owner == nil then
+        Movement:Cancel()
+    end
+    State.AutoLevelRouteReason = "Idle"
     self:Transition(AUTO_LEVEL_STATES.STOPPED, reason or "Disabled", self.VerificationNote)
 end
 
@@ -39816,14 +40431,18 @@ function AutoLevelEngine:_step(myToken)
 
     if self._pendingLevelUp ~= nil and self.State ~= AUTO_LEVEL_STATES.INITIALIZING and self.State ~= AUTO_LEVEL_STATES.LEVEL_UP_DETECTED and self.State ~= AUTO_LEVEL_STATES.PROGRESSION_UPDATED then
         self._pendingLevelUp = nil
-        self:Transition(AUTO_LEVEL_STATES.LEVEL_UP_DETECTED, "Level changed to " .. tostring(State.PlayerLevel))
-        return
+        local qInfo = State.QuestInfo
+        if not (qInfo and qInfo.NearlyDone and not qInfo.Completed) then
+            self:Transition(AUTO_LEVEL_STATES.LEVEL_UP_DETECTED, "Level changed to " .. tostring(State.PlayerLevel))
+            return
+        end
     end
 
     local st = self.State
 
     if st == AUTO_LEVEL_STATES.INITIALIZING then
         self.RetryCount = 0
+        self._lastQuestAttemptAt = 0
         if Discovery.LastScanAt == 0 and not Discovery.LastScanCancelled then
             if not Discovery.IsScanning and not self._initScanTriggered then
                 self._initScanTriggered = true
@@ -39852,20 +40471,29 @@ function AutoLevelEngine:_step(myToken)
         self:Transition(AUTO_LEVEL_STATES.IDENTIFYING_ISLAND, "Matched Level " .. tostring(State.PlayerLevel))
 
     elseif st == AUTO_LEVEL_STATES.IDENTIFYING_ISLAND then
-        local stage = ProgressionDB:GetStageForLevel(State.PlayerLevel)
+        Discovery:RefreshQuestStatus()
+        ProgressionDB:EvaluateRuntime(Discovery)
+        Discovery:UpdateCurrentIsland()
+        local root = CharacterUtil.GetRoot()
+        local stage, routeReason
+        if State.AutoLevelSmartQuest ~= false then
+            stage, routeReason = ProgressionDB:SelectBestStage(State.PlayerLevel, root and root.Position or nil, Discovery, self.CurrentStage)
+        else
+            stage = ProgressionDB:GetStageForLevel(State.PlayerLevel)
+            routeReason = stage and ("Level Bracket Lv " .. stage.MinLevel .. "-" .. stage.MaxLevel) or "Unknown"
+        end
         if not stage then
             self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "No progression stage for level", "UNAVAILABLE")
             return
         end
         self.CurrentStage = stage
-        ProgressionDB:EvaluateRuntime(Discovery)
-        Discovery:UpdateCurrentIsland()
+        State.AutoLevelRouteReason = routeReason or stage.Island
 
         if stage.DiscoveryStatus == "NOT FOUND" and stage.MatchedMobCount == 0 then
             self.RetryCount += 1
             self:Transition(
                 AUTO_LEVEL_STATES.ERROR_RECOVERY,
-                ("Stage '%s' not verified in Workspace"):format(stage.Island),
+                ("Stage '%s' not found in Workspace"):format(stage.Island),
                 stage.VerificationStatus
             )
             return
@@ -39873,13 +40501,13 @@ function AutoLevelEngine:_step(myToken)
 
         self.RetryCount = 0
         if State.AutoLevelAutoQuest then
-            self:Transition(AUTO_LEVEL_STATES.FINDING_QUEST_GIVER, "Checking quest availability", stage.VerificationStatus)
-        elseif State.AutoLevelMobPreview then
-            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Positioning preview (Combat/EXP unverified)", "PARTIALLY VERIFIED")
+            self:Transition(AUTO_LEVEL_STATES.FINDING_QUEST_GIVER, "Evaluating quest: " .. tostring(State.AutoLevelRouteReason), stage.VerificationStatus)
+        elseif State.AutoLevelMobPreview or State.AutoLevelQuestFallbackMob then
+            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Mob Grind (" .. tostring(State.AutoLevelRouteReason) .. ")", "PARTIALLY VERIFIED")
         else
             self:Transition(
                 AUTO_LEVEL_STATES.ERROR_RECOVERY,
-                "Auto Quest disabled & Combat unverified",
+                "Auto Quest disabled & Mob fallback off",
                 "UNVERIFIED"
             )
         end
@@ -39892,47 +40520,86 @@ function AutoLevelEngine:_step(myToken)
             return
         end
 
-        -- Strict guard: never execute unverified Quest Giver prompts or quest remotes
-        if not stage.QuestVerified then
-            if State.AutoLevelMobPreview then
-                self:Transition(
-                    AUTO_LEVEL_STATES.FINDING_TARGET_MOB,
-                    "Quest unverified — mob positioning preview only (no combat/EXP claim)",
-                    "UNVERIFIED (Preview Only)"
-                )
+        local qInfo = State.QuestInfo or {}
+        if qInfo.Active and not qInfo.Completed then
+            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Active quest: " .. tostring(State.QuestStatus), "PARTIALLY VERIFIED")
+            return
+        end
+
+        local now = os.clock()
+        if stage.QuestVerified and stage.MatchedQuestGiver and stage.QuestGiverPrompt and (now - (self._lastQuestAttemptAt or 0)) >= 5.0 then
+            self:Transition(AUTO_LEVEL_STATES.ACCEPTING_QUEST, "Approaching " .. stage.MatchedQuestGiver.Name)
+            return
+        end
+
+        if State.AutoLevelMobPreview or State.AutoLevelQuestFallbackMob then
+            self:Transition(
+                AUTO_LEVEL_STATES.FINDING_TARGET_MOB,
+                "Mob grind active (" .. tostring(State.AutoLevelRouteReason) .. ")",
+                "PARTIALLY VERIFIED (Smart Mob)"
+            )
+        else
+            self.RetryCount += 1
+            self:Transition(
+                AUTO_LEVEL_STATES.ERROR_RECOVERY,
+                ("Quest Giver '%s' unverified"):format(tostring(stage.QuestGiver or "Unknown")),
+                "UNVERIFIED"
+            )
+        end
+
+    elseif st == AUTO_LEVEL_STATES.ACCEPTING_QUEST then
+        local stage = self.CurrentStage
+        local root = CharacterUtil.GetRoot()
+        if not stage or not stage.MatchedQuestGiver or not stage.MatchedQuestGiver.Instance or not stage.MatchedQuestGiver.Instance.Parent or not root then
+            if State.AutoLevelMobPreview or State.AutoLevelQuestFallbackMob then
+                self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Quest Giver absent — farming mobs", "PARTIALLY VERIFIED")
             else
-                self.RetryCount += 1
-                self:Transition(
-                    AUTO_LEVEL_STATES.ERROR_RECOVERY,
-                    ("Quest Giver '%s' interaction unverified"):format(tostring(stage.QuestGiver or "Unknown")),
-                    "UNVERIFIED"
-                )
+                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Quest Giver unavailable", "UNVERIFIED")
             end
             return
         end
-        self:Transition(AUTO_LEVEL_STATES.ACCEPTING_QUEST, "Verified quest ready")
 
-    elseif st == AUTO_LEVEL_STATES.ACCEPTING_QUEST then
-        -- Gated until quest schema is verified in live game
-        self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Quest acceptance schema unverified", "UNVERIFIED")
+        local qPos = CharacterUtil.GetInstancePosition(stage.MatchedQuestGiver.Instance)
+        if not qPos then
+            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "No Quest Giver pos — farming mobs", "PARTIALLY VERIFIED")
+            return
+        end
+        if FeatureCoordinator:CanUseMovement("AutoLevel", true) then
+            local moveState = Movement:DriveTween("AutoLevel", CFrame.new(qPos + Vector3.new(0, 3, 4)), State.TweenSpeed, { ArrivalDist = 8 })
+            if moveState == "Arrived" then
+                self._lastQuestAttemptAt = os.clock()
+                activateWorldTarget(stage.MatchedQuestGiver.Instance, root)
+                Discovery:RefreshQuestStatus(true)
+                if State.QuestInfo and State.QuestInfo.Active then
+                    self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Quest active — engaging mobs", "PARTIALLY VERIFIED")
+                elseif State.AutoLevelMobPreview or State.AutoLevelQuestFallbackMob then
+                    self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Quest prompt opened — farming stage mobs", "PARTIALLY VERIFIED")
+                else
+                    self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Awaiting manual quest UI acceptance", "UNVERIFIED")
+                end
+            elseif self:IsTimedOut() then
+                Movement:Cancel()
+                self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Quest Giver travel timed out", "PARTIALLY VERIFIED")
+            end
+        end
 
     elseif st == AUTO_LEVEL_STATES.FINDING_TARGET_MOB then
         local mob = self:FindValidMob(self.CurrentStage)
         if mob then
             self.CurrentMob = mob
             self.RetryCount = 0
-            self:Transition(AUTO_LEVEL_STATES.TRAVELING_TO_TARGET, "Approaching " .. mob.Name, "PARTIALLY VERIFIED (Positioning)")
+            self:Transition(AUTO_LEVEL_STATES.TRAVELING_TO_TARGET, "Targeting " .. mob.Name, "PARTIALLY VERIFIED (Smart Target)")
         elseif self:IsTimedOut() then
             self.RetryCount += 1
-            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Timed out searching for stage mobs", "UNVERIFIED")
+            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "No alive mobs in stage — re-evaluating", "UNVERIFIED")
         end
 
     elseif st == AUTO_LEVEL_STATES.TRAVELING_TO_TARGET then
         local mob = self.CurrentMob
         local root = CharacterUtil.GetRoot()
-        if not mob or not mob.Model.Parent or not mob.Root.Parent or mob.Humanoid.Health <= 0 then
+        if not TargetSelector.IsTargetValid(mob) then
             self.CurrentMob = nil
-            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Target lost — reselecting")
+            self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Target defeated/lost — reselecting")
             return
         end
         if not root then
@@ -39946,19 +40613,31 @@ function AutoLevelEngine:_step(myToken)
             return
         end
 
-        local targetCf = mob.Root.CFrame * getApproachOffsetCFrame(State.AutoLevelSafeMode, 9, 4)
-        local moveState = Movement:DriveTween("AutoLevel", targetCf, State.TweenSpeed, { ArrivalDist = 7 })
-        if moveState == "Arrived" then
-            self:Transition(AUTO_LEVEL_STATES.FARMING, "In position (Combat/EXP unverified)", "PARTIALLY VERIFIED (Positioning)")
-        elseif moveState == "NoChar" then
-            self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Character missing")
+        if FeatureCoordinator:CanUseMovement("AutoLevel", true) then
+            local stageMinLv = self.CurrentStage and self.CurrentStage.MinLevel or 0
+            local safeY = State.AutoLevelSafeMode and (stageMinLv >= 325 and 11 or 9) or nil
+            local moveState = Movement:DriveCombatPosition("AutoLevel", mob, State.TweenSpeed, {
+                SafeY = safeY,
+                SafeZ = 4,
+                AttackRange = math.max(State.AutoLevelAttackDist or 12, 6),
+                HoldRange = math.max((State.AutoLevelAttackDist or 12) + 4, 14),
+                ArrivalDist = 7,
+            })
+            if moveState == "Arrived" or moveState == "InRange" then
+                self:Transition(AUTO_LEVEL_STATES.FARMING, "Engaging " .. mob.Name, "PARTIALLY VERIFIED (Active)")
+            elseif moveState == "Stalled" then
+                self.CurrentMob = nil
+                self:Transition(AUTO_LEVEL_STATES.FINDING_TARGET_MOB, "Travel stalled — selecting alternate target")
+            elseif moveState == "NoChar" then
+                self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Character missing")
+            end
         end
 
     elseif st == AUTO_LEVEL_STATES.FARMING then
         local mob = self.CurrentMob
         local root = CharacterUtil.GetRoot()
         local hum = CharacterUtil.GetHumanoid()
-        if not mob or not mob.Model.Parent or not mob.Root.Parent or mob.Humanoid.Health <= 0 then
+        if not TargetSelector.IsTargetValid(mob) then
             self.CurrentMob = nil
             self:Transition(AUTO_LEVEL_STATES.CHECKING_QUEST_PROGRESS, "Target defeated/despawned")
             return
@@ -39967,16 +40646,21 @@ function AutoLevelEngine:_step(myToken)
             self:Transition(AUTO_LEVEL_STATES.ERROR_RECOVERY, "Player incapacitated")
             return
         end
-        if State.AutoLevelSafeMode and (hum.Health / math.max(hum.MaxHealth, 1)) <= 0.25 then
-            root.CFrame = mob.Root.CFrame * CFrame.new(0, 28, 0)
-            self:Transition(AUTO_LEVEL_STATES.FARMING, "Safe Mode evading (low HP)")
+        local stageMinLv = self.CurrentStage and self.CurrentStage.MinLevel or 0
+        local hpThreshold = (stageMinLv >= 325) and 0.35 or 0.25 -- Vox Armor enemies at Lv325+ pierce Logia immunity
+        if State.AutoLevelSafeMode and (hum.Health / math.max(hum.MaxHealth, 1)) <= hpThreshold then
+            Movement:Cancel()
+            Movement.Phase = "Evading"
+            root.CFrame = mob.Root.CFrame * CFrame.new(0, 30, 0)
+            self:Transition(AUTO_LEVEL_STATES.FARMING, "Safe Mode evading (low HP / Vox Armor)")
             return
         end
 
-        local desiredPos = (mob.Root.CFrame * getApproachOffsetCFrame(State.AutoLevelSafeMode, 9, 4)).Position
-        if (root.Position - desiredPos).Magnitude > 14 then
-            self:Transition(AUTO_LEVEL_STATES.TRAVELING_TO_TARGET, "Mob moved — closing distance")
+        local desiredPos = (mob.Root.CFrame * getApproachOffsetCFrame(State.AutoLevelSafeMode, stageMinLv >= 325 and 11 or 9, 4)).Position
+        if (root.Position - desiredPos).Magnitude > math.max(State.AutoLevelAttackDist or 14, 10) then
+            self:Transition(AUTO_LEVEL_STATES.TRAVELING_TO_TARGET, "Repositioning into range")
         else
+            Movement.Phase = "HoldingPosition"
             faceTargetIfNeeded(root, mob.Root.Position)
         end
 
@@ -39989,23 +40673,33 @@ function AutoLevelEngine:_step(myToken)
         end
 
     elseif st == AUTO_LEVEL_STATES.QUEST_COMPLETED then
-        if self.CurrentStage and self.CurrentStage.QuestVerified then
-            self:Transition(AUTO_LEVEL_STATES.RETURNING_TO_QUEST_GIVER, "Returning to Quest Giver")
+        local qInfo = State.QuestInfo or {}
+        if State.AutoLevelAutoRepeat and State.AutoLevelAutoQuest and self.CurrentStage and self.CurrentStage.QuestVerified and (qInfo.AutoRepeatAvailable or (os.clock() - (self._lastQuestAttemptAt or 0)) >= 6.0) then
+            self:Transition(AUTO_LEVEL_STATES.RETURNING_TO_QUEST_GIVER, "Refreshing / repeating quest")
         else
-            self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Rechecking level")
+            self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Quest complete — checking progression")
         end
 
     elseif st == AUTO_LEVEL_STATES.RETURNING_TO_QUEST_GIVER then
-        self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Quest turn-in unverified")
+        if self.CurrentStage and self.CurrentStage.QuestVerified then
+            self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Ready for next quest cycle")
+        else
+            self:Transition(AUTO_LEVEL_STATES.CHECKING_PLAYER_LEVEL, "Rechecking level")
+        end
 
     elseif st == AUTO_LEVEL_STATES.LEVEL_UP_DETECTED then
         self:Transition(AUTO_LEVEL_STATES.PROGRESSION_UPDATED, "Recalculating progression stage")
 
     elseif st == AUTO_LEVEL_STATES.PROGRESSION_UPDATED then
-        local newStage = ProgressionDB:GetStageForLevel(State.PlayerLevel)
+        local newStage = State.AutoLevelSmartQuest ~= false
+            and ProgressionDB:SelectBestStage(State.PlayerLevel, CharacterUtil.GetRoot() and CharacterUtil.GetRoot().Position or nil, Discovery, self.CurrentStage)
+            or ProgressionDB:GetStageForLevel(State.PlayerLevel)
         if newStage ~= self.CurrentStage then
             self.CurrentMob = nil
-            Movement:Cancel()
+            TargetSelector._locks["AutoLevel"] = nil
+            if Movement._owner == "AutoLevel" then
+                Movement:Cancel()
+            end
         end
         self:Transition(AUTO_LEVEL_STATES.IDENTIFYING_ISLAND, "Progression updated for Lv " .. tostring(State.PlayerLevel))
 
@@ -40200,6 +40894,42 @@ function CombatEngine:GetSelectedSkillKeys()
     return ordered
 end
 
+function CombatEngine:ClassifyTool(tool)
+    if not tool then
+        return { Name = "None", Class = "None", Category = "None", Mastery = nil, HasM1 = false, OptimalRange = 14 }
+    end
+    local catalog = Discovery.ToolCatalog and Discovery.ToolCatalog[tool.Name]
+    if catalog then
+        return catalog
+    end
+    local name = tool.Name
+    local cls = "Tool"
+    if ProgressionDB.NameMatches(name, VoxSeasDB.Swords) then
+        cls = "Sword"
+    elseif ProgressionDB.NameMatches(name, VoxSeasDB.Guns) then
+        cls = "Gun"
+    elseif ProgressionDB.NameMatches(name, VoxSeasDB.FightingStyles) then
+        cls = "FightingStyle"
+    elseif string.find(string.lower(name), "fruit", 1, true) then
+        cls = "Fruit"
+    else
+        for _, fInfo in ipairs(VoxSeasDB.Fruits) do
+            if ProgressionDB.NameMatches(name, { fInfo.Name }) then
+                cls = "Fruit"
+                break
+            end
+        end
+    end
+    return {
+        Name = name,
+        Class = cls,
+        Category = cls,
+        Mastery = tonumber(tool:GetAttribute("Mastery")),
+        HasM1 = true,
+        OptimalRange = cls == "Gun" and 36 or (cls == "Fruit" and 20 or 14),
+    }
+end
+
 function CombatEngine:FindTarget(rootPos)
     if not rootPos then
         self._cachedTarget = nil
@@ -40209,7 +40939,7 @@ function CombatEngine:FindTarget(rootPos)
     local maxDist = math.max(tonumber(State.CombatMaxDistance) or 80, 10)
     local now = os.clock()
 
-    if self._cachedTarget and self._cachedTargetMode == mode and (now - self._cachedTargetAt) < 0.45 and isValidCombatant(self._cachedTarget) then
+    if self._cachedTarget and self._cachedTargetMode == mode and (now - self._cachedTargetAt) < 0.45 and TargetSelector.IsTargetValid(self._cachedTarget) then
         local cachedDist = (self._cachedTarget.Root.Position - rootPos).Magnitude
         if cachedDist <= maxDist then
             if mode ~= "Selected Target" or self._cachedTarget.Name == State.SelectedBoss or self._cachedTarget.Name == State.SelectedEnemy then
@@ -40218,47 +40948,8 @@ function CombatEngine:FindTarget(rootPos)
         end
     end
 
-    local function considerList(list, bestEntry, bestDist)
-        for _, entry in ipairs(list) do
-            if isValidCombatant(entry) then
-                local d = (entry.Root.Position - rootPos).Magnitude
-                if d <= maxDist and d < bestDist then
-                    bestDist = d
-                    bestEntry = entry
-                end
-            end
-        end
-        return bestEntry, bestDist
-    end
-
-    if mode == "Selected Target" then
-        local bestEntry, bestDist = nil, math.huge
-        local wantedBoss = State.SelectedBoss
-        local wantedEnemy = State.SelectedEnemy
-        local function matchByName(list, wantedName)
-            if not wantedName or wantedName == "" then
-                return
-            end
-            for _, entry in ipairs(list) do
-                if entry.Name == wantedName and isValidCombatant(entry) then
-                    local d = (entry.Root.Position - rootPos).Magnitude
-                    if d <= maxDist and d < bestDist then
-                        bestDist = d
-                        bestEntry = entry
-                    end
-                end
-            end
-        end
-        matchByName(Discovery.Bosses, wantedBoss)
-        matchByName(Discovery.Enemies, wantedEnemy)
-        self._cachedTarget = bestEntry
-        self._cachedTargetAt = now
-        self._cachedTargetMode = mode
-        return bestEntry, bestEntry and bestDist or nil
-    end
-
-    -- Cooperate with AutoLevel / AutoBoss active targets when in range
-    if mode ~= "Mobs Only" and Runtime:IsEnabled("AutoBoss") and isValidCombatant(BossManager and BossManager.CurrentTarget) then
+    -- Respect higher-priority owners first (Boss > AutoLevel) when within range
+    if mode ~= "Mobs Only" and Runtime:IsEnabled("AutoBoss") and TargetSelector.IsTargetValid(BossManager and BossManager.CurrentTarget) then
         local bTarget = BossManager.CurrentTarget
         local d = (bTarget.Root.Position - rootPos).Magnitude
         if d <= maxDist then
@@ -40268,7 +40959,7 @@ function CombatEngine:FindTarget(rootPos)
             return bTarget, d
         end
     end
-    if mode ~= "Bosses Only" and Runtime:IsEnabled("AutoLevel") and isValidCombatant(AutoLevelEngine.CurrentMob) then
+    if mode ~= "Bosses Only" and Runtime:IsEnabled("AutoLevel") and TargetSelector.IsTargetValid(AutoLevelEngine.CurrentMob) then
         local mTarget = AutoLevelEngine.CurrentMob
         local d = (mTarget.Root.Position - rootPos).Magnitude
         if d <= maxDist then
@@ -40279,29 +40970,65 @@ function CombatEngine:FindTarget(rootPos)
         end
     end
 
-    local bestEntry, bestDist = nil, math.huge
+    local pool = Discovery.Enemies
     if mode == "Bosses Only" then
-        bestEntry, bestDist = considerList(Discovery.Bosses, bestEntry, bestDist)
-    elseif mode == "Mobs Only" then
-        bestEntry, bestDist = considerList(Discovery.Enemies, bestEntry, bestDist)
-    else
-        bestEntry, bestDist = considerList(Discovery.Bosses, bestEntry, bestDist)
-        bestEntry, bestDist = considerList(Discovery.Enemies, bestEntry, bestDist)
+        pool = Discovery.Bosses
+    elseif mode == "Selected Target" then
+        local wantedName = State.SelectedBoss or State.SelectedEnemy
+        local bestB, distB = TargetSelector:SelectFromPool("CombatEngine", Discovery.Bosses, rootPos, { MaxDistance = maxDist, Mode = "Nearest", ExactName = State.SelectedBoss, HysteresisSec = 1.2 })
+        local bestE, distE = TargetSelector:SelectFromPool("CombatEngine", Discovery.Enemies, rootPos, { MaxDistance = maxDist, Mode = "Nearest", ExactName = State.SelectedEnemy, HysteresisSec = 1.2 })
+        local best = (bestB and (not bestE or distB <= distE)) and bestB or bestE
+        local dist = (best == bestB) and distB or distE
+        self._cachedTarget, self._cachedTargetAt, self._cachedTargetMode = best, now, mode
+        return best, dist
+    elseif mode == "Nearest Valid" then
+        local bestB, distB = TargetSelector:SelectFromPool("CombatEngine", Discovery.Bosses, rootPos, { MaxDistance = maxDist, Mode = "Smart Score", ClusterBonus = 15, HysteresisSec = 1.2 })
+        if bestB then
+            self._cachedTarget, self._cachedTargetAt, self._cachedTargetMode = bestB, now, mode
+            return bestB, distB
+        end
     end
+
+    local qTarget = State.QuestInfo and State.QuestInfo.Active and State.QuestInfo.TargetMob or nil
+    local bestEntry, bestDist = TargetSelector:SelectFromPool("CombatEngine", pool, rootPos, {
+        MaxDistance = maxDist,
+        Mode = State.CombatMode == "Fruit Main" and "Smart Score" or "Nearest",
+        QuestTarget = qTarget,
+        ClusterBonus = 15,
+        HysteresisSec = 1.2,
+    })
     self._cachedTarget = bestEntry
     self._cachedTargetAt = now
     self._cachedTargetMode = mode
-    return bestEntry, bestEntry and bestDist or nil
+    return bestEntry, bestDist
 end
 
 function CombatEngine:TryAutoEquip(char, hum, now)
     local equipped = char:FindFirstChildOfClass("Tool")
     local wanted = State.CombatSelectedWeapon
-    if wanted == nil or wanted == "Auto (First Tool)" then
-        if equipped then
-            return equipped
+    local combatMode = State.CombatMode or "Balanced"
+
+    local function matchesWanted(toolObj)
+        if not toolObj or not toolObj:IsA("Tool") then
+            return false
         end
-    elseif equipped and equipped.Name == wanted then
+        if wanted and wanted ~= "Auto (First Tool)" then
+            return toolObj.Name == wanted
+        end
+        local info = self:ClassifyTool(toolObj)
+        if combatMode == "Fruit Main" then
+            return info.Class == "Fruit"
+        elseif combatMode == "Sword Main" then
+            return info.Class == "Sword"
+        elseif combatMode == "Fighting Style" then
+            return info.Class == "FightingStyle"
+        end
+        return true
+    end
+
+    if equipped and matchesWanted(equipped) then
+        local eqInfo = self:ClassifyTool(equipped)
+        State.WeaponCategory = eqInfo.Class .. (eqInfo.Mastery and (" (M" .. tostring(eqInfo.Mastery) .. ")") or "")
         return equipped
     end
 
@@ -40313,24 +41040,28 @@ function CombatEngine:TryAutoEquip(char, hum, now)
         return equipped
     end
 
-    local toolToEquip = nil
+    local toolToEquip, fallbackTool = nil, nil
     for _, child in ipairs(backpack:GetChildren()) do
         if child:IsA("Tool") then
-            if wanted == nil or wanted == "Auto (First Tool)" or child.Name == wanted then
+            fallbackTool = fallbackTool or child
+            if matchesWanted(child) then
                 toolToEquip = child
                 break
             end
         end
     end
+    toolToEquip = toolToEquip or ((wanted == nil or wanted == "Auto (First Tool)") and fallbackTool or nil)
     if toolToEquip then
         self._nextEquipAt = now + 0.45
         pcall(hum.EquipTool, hum, toolToEquip)
+        local eqInfo = self:ClassifyTool(toolToEquip)
+        State.WeaponCategory = eqInfo.Class .. (eqInfo.Mastery and (" (M" .. tostring(eqInfo.Mastery) .. ")") or "")
         return toolToEquip
     end
     return equipped
 end
 
-function CombatEngine:TryAttack(char, now)
+function CombatEngine:TryAttack(char, now, toolInfo)
     if now < self._nextAttackAt then
         return false
     end
@@ -40338,7 +41069,8 @@ function CombatEngine:TryAttack(char, now)
     if tool then
         self._nextAttackAt = now + math.max(tonumber(State.LocalAttackInterval) or 0.18, 0.08)
         pcall(tool.Activate, tool)
-        return true, "Tool:Activate (" .. tool.Name .. ")"
+        local clsLabel = (toolInfo and toolInfo.Class == "Fruit") and "Fruit M1" or ((toolInfo and toolInfo.Class) or "M1")
+        return true, ("%s (%s)"):format(clsLabel, tool.Name)
     elseif Compat.Caps.mouse1click and (not Compat.Caps.isrbxactive or Compat._fn.isrbxactive()) then
         self._nextAttackAt = now + math.max(tonumber(State.LocalAttackInterval) or 0.18, 0.08)
         pcall(Compat._fn.mouse1click)
@@ -40347,8 +41079,8 @@ function CombatEngine:TryAttack(char, now)
     return false, nil
 end
 
-function CombatEngine:TrySkill(now)
-    if not Compat.Caps.keyclick then
+function CombatEngine:TrySkill(now, target, clusterCount, toolInfo)
+    if not Compat.Caps.keyclick or State.CombatMode == "M1 Only" then
         return false, nil
     end
     if now < self._nextSkillGlobalAt then
@@ -40358,9 +41090,21 @@ function CombatEngine:TrySkill(now)
     if #keys == 0 then
         return false, nil
     end
+    -- Combat Priority System: conserve heavy skills on low-HP non-boss finisher mobs
+    if State.CombatUsePriority ~= false and target and target.Kind ~= "Boss" and target.Humanoid then
+        local minPct = math.clamp(tonumber(State.CombatSkillMinHpPct) or 15, 0, 60) / 100
+        local hpFrac = target.Humanoid.Health / math.max(target.Humanoid.MaxHealth, 1)
+        if hpFrac <= minPct and (clusterCount or 1) <= 1 then
+            return false, nil
+        end
+    end
+
     local cooldown = math.max(tonumber(State.CombatSkillCooldown) or 2.0, 0.3)
-    for step = 1, #keys do
-        local idx = ((self._skillCursor + step - 1) % #keys) + 1
+    -- Favor AoE heavy keys (C/V/X/Z) cleanly when grouped mobs >= AoE threshold
+    local isCluster = (clusterCount or 1) >= (tonumber(State.CombatAoEClusterThreshold) or 2)
+    local startOffset = isCluster and math.min(2, #keys) or 1
+    for step = 0, #keys - 1 do
+        local idx = ((self._skillCursor + startOffset + step - 1) % #keys) + 1
         local key = keys[idx]
         if now >= (self._skillNextReady[key] or 0) then
             local vk = SKILL_VK_MAP[key]
@@ -40368,7 +41112,8 @@ function CombatEngine:TrySkill(now)
                 self._skillCursor = idx
                 self._skillNextReady[key] = now + cooldown
                 self._nextSkillGlobalAt = now + 0.35
-                return true, "KeyClick (" .. key .. ")"
+                local clsPrefix = (toolInfo and toolInfo.Class == "Fruit") and "Fruit " or ""
+                return true, ("%sSkill [%s]%s"):format(clsPrefix, key, isCluster and " (AoE)" or "")
             end
         end
     end
@@ -40387,12 +41132,14 @@ function CombatEngine:StopAll()
     self._cachedTarget = nil
     self._cachedTargetAt = 0
     self._errorStreak = 0
+    TargetSelector._locks["CombatEngine"] = nil
     Runtime:UnscheduleTask("CombatEngine", false)
     Runtime:ClearBucket("CombatEngine")
     table.clear(self._skillNextReady)
     self._nextAttackAt = 0
     self._nextEquipAt = 0
     self._nextSkillGlobalAt = 0
+    State.CombatActiveAction = "Idle"
     self:_setStatus("Idle", "None", nil, "None")
 end
 
@@ -40428,13 +41175,19 @@ function CombatEngine:SyncWorker()
 
             if not char or not hum or not root or hum.Health <= 0 then
                 self._cachedTarget = nil
+                State.CombatActiveAction = "Paused"
                 self:_setStatus("Paused (Dead / Respawning)", "None", nil, "Waiting")
                 return 0.25
             end
 
+            local eqTool = nil
             if Runtime:IsEnabled("CombatAutoEquip") then
-                self:TryAutoEquip(char, hum, now)
+                eqTool = self:TryAutoEquip(char, hum, now)
+            else
+                eqTool = char:FindFirstChildOfClass("Tool")
             end
+            local toolInfo = self:ClassifyTool(eqTool)
+            State.WeaponCategory = toolInfo.Class .. (toolInfo.Mastery and (" (M" .. tostring(toolInfo.Mastery) .. ")") or "")
 
             local target, dist = self:FindTarget(root.Position)
             local targetLabel = target and target.Name or "None"
@@ -40443,25 +41196,29 @@ function CombatEngine:SyncWorker()
             local canAct = (not State.CombatRequireTarget) or (target ~= nil)
 
             if not (attackOn or skillOn) then
-                local eq = char:FindFirstChildOfClass("Tool")
-                self:_setStatus("Auto Equip Active", targetLabel, dist, eq and ("Held: " .. eq.Name) or "Equipping")
+                self:_setStatus("Auto Equip Active", targetLabel, dist, eqTool and ("Held: " .. eqTool.Name) or "Equipping")
             elseif not canAct then
+                State.CombatActiveAction = "Waiting"
                 self:_setStatus("Waiting for Target", "None", nil, "Range Guard")
             else
+                local clusterCount = (target and target.Root) and TargetSelector:CountNearbyMobs(target.Root.Position, 22) or 1
                 local didAct, actLabel = false, nil
                 if skillOn then
-                    local okSkill, skLabel = self:TrySkill(now)
+                    local okSkill, skLabel = self:TrySkill(now, target, clusterCount, toolInfo)
                     if okSkill then
                         didAct = true
                         actLabel = skLabel
                     end
                 end
-                if attackOn then
-                    local okAtk, atkLabel = self:TryAttack(char, now)
+                if attackOn and (not didAct or State.CombatPreferFruitM1 ~= false or toolInfo.Class ~= "Fruit") then
+                    local okAtk, atkLabel = self:TryAttack(char, now, toolInfo)
                     if okAtk then
                         didAct = true
                         actLabel = actLabel or atkLabel
                     end
+                end
+                if didAct and actLabel then
+                    State.CombatActiveAction = actLabel
                 end
                 local label = target and ("Engaging " .. target.Name) or "Free Swing / Skill"
                 self:_setStatus(label, targetLabel, dist, didAct and actLabel or self.LastAction)
@@ -40479,6 +41236,8 @@ local BOSS_CATEGORIES = {
     NORMAL = "Normal Island Bosses",
     WANTED = "Wanted Pirates",
     WORLD  = "World Bosses",
+    EVENT  = "Marine Fort / Events",
+    ROOM   = "Boss Rooms",
     SUMMON = "Raid / Summon Bosses",
 }
 
@@ -40522,6 +41281,26 @@ function BossManager:ClassifyBoss(bossName)
             cat, loc, gated = BOSS_CATEGORIES.SUMMON, entry.Location, true
             matched = true
             break
+        end
+    end
+
+    if not matched then
+        for _, entry in ipairs(ProgressionDB.WorldBosses.EventBosses or {}) do
+            if ProgressionDB.NameMatches(nameStr, { entry.Name }) or string.find(lowerName, "marine fort", 1, true) then
+                cat, loc, gated = BOSS_CATEGORIES.EVENT, entry.Location, false
+                matched = true
+                break
+            end
+        end
+    end
+
+    if not matched then
+        for _, entry in ipairs(ProgressionDB.WorldBosses.RoomBosses or {}) do
+            if ProgressionDB.NameMatches(nameStr, { entry.Name }) then
+                cat, loc, gated = BOSS_CATEGORIES.ROOM, entry.Location, false
+                matched = true
+                break
+            end
         end
     end
 
@@ -40626,6 +41405,12 @@ function BossManager:Init()
     for _, wb in ipairs(ProgressionDB.WorldBosses.WorldBosses or {}) do
         addCatalog(wb.Name, BOSS_CATEGORIES.WORLD, wb.Location, false)
     end
+    for _, eb in ipairs(ProgressionDB.WorldBosses.EventBosses or {}) do
+        addCatalog(eb.Name, BOSS_CATEGORIES.EVENT, eb.Location, false)
+    end
+    for _, rb in ipairs(ProgressionDB.WorldBosses.RoomBosses or {}) do
+        addCatalog(rb.Name, BOSS_CATEGORIES.ROOM, rb.Location, false)
+    end
     for _, sb in ipairs(ProgressionDB.WorldBosses.SummonBosses or {}) do
         addCatalog(sb.Name, BOSS_CATEGORIES.SUMMON, sb.Location, true)
     end
@@ -40681,6 +41466,8 @@ function BossManager:OnBossEvent(eventKind, bossName, model)
     elseif eventKind == "Defeated" then
         rec.LastDefeatAt = now
         rec.LastState = "Defeated"
+        rec.Kills = (rec.Kills or 0) + 1
+        rec.FirstCleared = true
         if self.CurrentTarget and self.CurrentTarget.Model == model then
             self.CurrentTarget = nil
         end
@@ -40841,6 +41628,23 @@ function BossManager:SelectAutoTarget()
     if #candidates == 0 then
         return nil
     end
+    local filtered = {}
+    for _, item in ipairs(candidates) do
+        local keep = true
+        if item.Category == BOSS_CATEGORIES.EVENT and State.BossEventEnabled == false then
+            keep = false
+        elseif item.Category == BOSS_CATEGORIES.ROOM and State.BossRoomEnabled == false then
+            keep = false
+        end
+        if keep then
+            table.insert(filtered, item)
+        end
+    end
+    candidates = filtered
+    if #candidates == 0 then
+        return nil
+    end
+
     local root = CharacterUtil.GetRoot()
     local rootPos = root and root.Position or nil
     local prio = State.BossPriority or "Selected Boss"
@@ -40879,6 +41683,30 @@ function BossManager:SelectAutoTarget()
             end
         end
         return best
+    elseif prio == "Best Score" then
+        local playerLv = tonumber(State.PlayerLevel) or 0
+        local best, bestScore = nil, -1e9
+        for _, item in ipairs(candidates) do
+            local d = rootPos and (item.Entry.Root.Position - rootPos).Magnitude or 0
+            local score = -d * 0.08
+            if item.Category == BOSS_CATEGORIES.ROOM or item.Category == BOSS_CATEGORIES.EVENT then
+                score += 65 -- High-value Update 0.5/1.0 encounter bonus
+            elseif item.Category == BOSS_CATEGORIES.WANTED then
+                score += 45
+            elseif item.Category == BOSS_CATEGORIES.WORLD then
+                score += (playerLv == 0 or playerLv >= 280) and 50 or -120
+            end
+            local maxHp = math.max(tonumber(item.Entry.Humanoid.MaxHealth) or 1, 1)
+            score += (1.0 - math.clamp(item.Entry.Humanoid.Health / maxHp, 0, 1)) * 25
+            if self.CurrentTarget == item.Entry then
+                score += 35 -- Target lock hysteresis
+            end
+            if score > bestScore then
+                bestScore = score
+                best = item.Entry
+            end
+        end
+        return best
     end
 
     local best, bestDist = nil, math.huge
@@ -40896,8 +41724,11 @@ function BossManager:StopAutoBoss(reason)
     self._token += 1
     self.CurrentTarget = nil
     self.Status = reason or "Idle"
+    FeatureCoordinator:Release("AutoBoss")
     Runtime:UnscheduleTask("AutoBoss", false)
-    Movement:Cancel()
+    if Movement._owner == "AutoBoss" or Movement._owner == nil then
+        Movement:Cancel()
+    end
     Runtime:ClearBucket("AutoBoss")
     self:_emitStatus()
 end
@@ -40919,7 +41750,10 @@ function BossManager:StartAutoBoss()
         MobileMultiplier = 1.25,
         PauseWhenHidden = false,
         OnStop = function()
-            Movement:Cancel()
+            FeatureCoordinator:Release("AutoBoss")
+            if Movement._owner == "AutoBoss" then
+                Movement:Cancel()
+            end
         end,
         Fn = function()
             if myToken ~= self._token or not Runtime:IsEnabled("AutoBoss") or Runtime.Destroyed then
@@ -40936,8 +41770,13 @@ function BossManager:StartAutoBoss()
                 return 0.35
             end
 
-            if State.BossSafeMode and (hum.Health / math.max(hum.MaxHealth, 1)) <= 0.25 and isValidCombatant(self.CurrentTarget) then
-                root.CFrame = self.CurrentTarget.Root.CFrame * CFrame.new(0, 28, 0)
+            local lowTarget = self.CurrentTarget
+            local isSeaEvent = lowTarget and (string.find(string.lower(lowTarget.Name), "beast", 1, true) ~= nil)
+            local hpThreshold = isSeaEvent and 0.35 or 0.25
+            if State.BossSafeMode and (hum.Health / math.max(hum.MaxHealth, 1)) <= hpThreshold and TargetSelector.IsTargetValid(lowTarget) then
+                Movement:Cancel()
+                Movement.Phase = "Evading"
+                root.CFrame = lowTarget.Root.CFrame * CFrame.new(0, isSeaEvent and 34 or 28, 0)
                 self.Status = "Safe Mode Evade (Low HP)"
                 self:_emitStatus()
                 return 0.35
@@ -40945,13 +41784,17 @@ function BossManager:StartAutoBoss()
 
             local now = os.clock()
             local target = self.CurrentTarget
-            if not isValidCombatant(target) or (now - lastSelectAt) >= 0.75 then
+            if not TargetSelector.IsTargetValid(target) or (now - lastSelectAt) >= 0.75 then
                 lastSelectAt = now
                 target = self:SelectAutoTarget()
             end
 
-            if not isValidCombatant(target) then
+            if not TargetSelector.IsTargetValid(target) then
                 self.CurrentTarget = nil
+                FeatureCoordinator:Release("AutoBoss")
+                if Movement._owner == "AutoBoss" then
+                    Movement:Cancel()
+                end
                 self.Status = (State.BossPriority == "Selected Boss" and (not State.SelectedBoss or State.SelectedBoss == ""))
                     and "Select a Boss First"
                     or "Waiting for Matching Boss"
@@ -40960,13 +41803,27 @@ function BossManager:StartAutoBoss()
             end
 
             self.CurrentTarget = target
-            local targetCf = target.Root.CFrame * getApproachOffsetCFrame(State.BossSafeMode, 10, 6)
+            if not FeatureCoordinator:CanUseMovement("AutoBoss", true) then
+                self.Status = "Yielding (" .. tostring(State.CoordOwner) .. ")"
+                self:_emitStatus()
+                return 0.25
+            end
+
+            local isSea = string.find(string.lower(target.Name), "beast", 1, true) ~= nil
+            local safeY = State.BossSafeMode and (isSea and 16 or 10) or nil
+            local targetCf = target.Root.CFrame * getApproachOffsetCFrame(State.BossSafeMode, isSea and 16 or 10, 6)
             local dist = (root.Position - targetCf.Position).Magnitude
             if dist > 7 then
                 self.Status = ("Approaching %s (%.0f st)"):format(target.Name, dist)
                 self:_emitStatus()
-                Movement:DriveTween("AutoBoss", targetCf, State.TweenSpeed, { ArrivalDist = 7 })
+                Movement:DriveCombatPosition("AutoBoss", target, State.TweenSpeed, {
+                    SafeY = safeY,
+                    SafeZ = 6,
+                    AttackRange = 9,
+                    ArrivalDist = 7,
+                })
             else
+                Movement.Phase = "HoldingPosition"
                 self.Status = ("Tracking %s (HP: %.0f)"):format(target.Name, target.Humanoid.Health)
                 self:_emitStatus()
                 faceTargetIfNeeded(root, Vector3.new(target.Root.Position.X, root.Position.Y, target.Root.Position.Z))
@@ -41034,7 +41891,7 @@ local function registerAllFeatures(uiRefs)
         end
     end)
 
-    -- Approach Selected Enemy (Tween positioning only; cached target & scheduler-driven)
+    -- Approach Selected Enemy (TargetSelector + FeatureCoordinator + DriveCombatPosition)
     Runtime:RegisterFeature("AutoApproachEnemy", function()
         pauseConflictingMovement("AutoApproachEnemy", "Approach Enemy")
         local cachedClosest = nil
@@ -41046,41 +41903,56 @@ local function registerAllFeatures(uiRefs)
             local hum = CharacterUtil.GetHumanoid()
             if not wanted or not root or not hum or hum.Health <= 0 then
                 cachedClosest = nil
+                TargetSelector._locks["AutoApproachEnemy"] = nil
+                FeatureCoordinator:Release("AutoApproachEnemy")
                 if Movement._owner == "AutoApproachEnemy" then
                     Movement:Cancel()
                 end
                 return 0.35
             end
             local now = os.clock()
-            if cachedWanted ~= wanted or not isValidCombatant(cachedClosest) or (now - lastLookupAt) >= 0.75 then
+            if cachedWanted ~= wanted or not TargetSelector.IsTargetValid(cachedClosest) or (now - lastLookupAt) >= 0.75 then
                 cachedWanted = wanted
                 lastLookupAt = now
-                cachedClosest = nil
-                local bestDist = math.huge
-                for _, entry in ipairs(Discovery.Enemies) do
-                    if entry.Name == wanted and isValidCombatant(entry) then
-                        local d = (entry.Root.Position - root.Position).Magnitude
-                        if d < bestDist then
-                            bestDist = d
-                            cachedClosest = entry
-                        end
-                    end
-                end
+                cachedClosest = TargetSelector:SelectFromPool("AutoApproachEnemy", Discovery.Enemies, root.Position, {
+                    MaxDistance = 3000,
+                    Mode = "Nearest",
+                    ExactName = wanted,
+                    HysteresisSec = 0.85,
+                })
             end
             local closest = cachedClosest
             if closest and featToken == Runtime:GetFeatureToken("AutoApproachEnemy") then
-                local targetCf = closest.Root.CFrame * getApproachOffsetCFrame(false)
-                local moveState = Movement:DriveTween("AutoApproachEnemy", targetCf, State.TweenSpeed, { ArrivalDist = 6 })
-                if moveState == "Arrived" and closest.Root.Parent then
-                    faceTargetIfNeeded(root, closest.Root.Position)
+                if not FeatureCoordinator:CanUseMovement("AutoApproachEnemy", true) then
+                    if Movement._owner == "AutoApproachEnemy" then
+                        Movement:Cancel()
+                    end
+                    return 0.3
                 end
-            elseif Movement._owner == "AutoApproachEnemy" then
-                Movement:Cancel()
+                local moveState = Movement:DriveCombatPosition("AutoApproachEnemy", closest, State.TweenSpeed, {
+                    ArrivalDist = 6,
+                    AttackRange = 9,
+                    HoldRange = 14,
+                })
+                if (moveState == "Arrived" or moveState == "InRange") and closest.Root and closest.Root.Parent then
+                    faceTargetIfNeeded(root, closest.Root.Position)
+                elseif moveState == "Stalled" then
+                    TargetSelector._locks["AutoApproachEnemy"] = nil
+                    cachedClosest = nil
+                end
+            else
+                TargetSelector._locks["AutoApproachEnemy"] = nil
+                FeatureCoordinator:Release("AutoApproachEnemy")
+                if Movement._owner == "AutoApproachEnemy" then
+                    Movement:Cancel()
+                end
             end
         end, function()
             return math.max(State.PollInterval, 0.1)
         end, { Priority = Runtime.Priority.HIGH, MobileMultiplier = 1.25 })
     end, function()
+        TargetSelector._locks["AutoApproachEnemy"] = nil
+        FeatureCoordinator:Release("AutoApproachEnemy")
         if Movement._owner == "AutoApproachEnemy" then
             Movement:Cancel()
         end
@@ -41124,10 +41996,19 @@ local function registerAllFeatures(uiRefs)
 
     Runtime:OnDied(function()
         BossManager._deadPaused = true
+        TargetSelector._locks["AutoBoss"] = nil
+        TargetSelector._locks["CombatEngine"] = nil
+        TargetSelector._locks["AutoApproachEnemy"] = nil
+        FeatureCoordinator:Release("AutoBoss")
+        FeatureCoordinator:Release("AutoLevel")
+        FeatureCoordinator:Release("AutoApproachEnemy")
         Movement:Cancel()
     end)
     Runtime:OnCharacter(function()
         BossManager._deadPaused = false
+        table.clear(TargetSelector._locks)
+        pcall(CharacterUtil.ReadRestrictions)
+        Discovery:RefreshPlayerProfile()
         if uiRefs.BindWeaponWatchers then
             uiRefs.BindWeaponWatchers()
         end
@@ -41137,10 +42018,19 @@ local function registerAllFeatures(uiRefs)
     local chestCooldowns = setmetatable({}, { __mode = "k" })
     local fruitCooldowns = setmetatable({}, { __mode = "k" })
     local dropCooldowns = setmetatable({}, { __mode = "k" })
+    local _collectorTargets = {}
+    local _lastUnderwaterGuardAt = 0
     Runtime._onResetState = function(preserveLogs)
         table.clear(chestCooldowns)
         table.clear(fruitCooldowns)
         table.clear(dropCooldowns)
+        table.clear(_collectorTargets)
+        table.clear(TargetSelector._locks)
+        FeatureCoordinator.ActiveOwner = "None"
+        FeatureCoordinator.ActivePriority = 0
+        State.CoordOwner = "None"
+        State.CombatActiveAction = "Idle"
+        State.AutoLevelRouteReason = "Idle"
         CombatEngine:StopAll()
         BossManager:StopAutoBoss("Reset")
         if not preserveLogs then
@@ -41168,12 +42058,12 @@ local function registerAllFeatures(uiRefs)
             },
         }
     end
-    local _collectorTargets = {}
     Runtime._onClearTempCaches = function()
         table.clear(chestCooldowns)
         table.clear(fruitCooldowns)
         table.clear(dropCooldowns)
         table.clear(_collectorTargets)
+        table.clear(TargetSelector._locks)
         ProgressionDB.ClearNormCache()
         table.clear(BossManager._classifyCache)
         BossManager._classifyCount = 0
@@ -41185,9 +42075,48 @@ local function registerAllFeatures(uiRefs)
             pcall(uiRefs.ResetUICaches)
         end
     end
+    local function scoreCollectCandidate(entry, dist, lootKind)
+        if not entry then
+            return dist
+        end
+        local low = string.lower(tostring(entry.Name or ""))
+        if lootKind == "World Drop" then
+            if string.find(low, "fruit", 1, true)
+                or string.find(low, "key", 1, true)
+                or string.find(low, "core", 1, true)
+                or string.find(low, "fragment", 1, true)
+                or string.find(low, "blueprint", 1, true)
+                or string.find(low, "relic", 1, true)
+                or string.find(low, "orb", 1, true) then
+                return dist * 0.55
+            end
+        elseif lootKind == "Chest" then
+            if string.find(low, "diamond", 1, true)
+                or string.find(low, "legend", 1, true)
+                or string.find(low, "myth", 1, true)
+                or string.find(low, "gold", 1, true)
+                or string.find(low, "treasure", 1, true) then
+                return dist * 0.72
+            end
+        end
+        return dist
+    end
+
+    local function isUnderwaterChestBlocked(entry, part, lootKind)
+        if lootKind ~= "Chest" or State.UnderwaterSafetyGuard == false or State.DivingMaskOwned then
+            return false
+        end
+        local low = string.lower(tostring(entry and entry.Name or ""))
+        if part and part.Position and part.Position.Y < -8 then
+            return true
+        end
+        return string.find(low, "sunken", 1, true) ~= nil or string.find(low, "underwater", 1, true) ~= nil
+    end
+
     local function collectNearestFromList(featureId, entries, cooldowns, cooldownSec, maxDist, extraValidFn, lootKind)
         if #entries == 0 then
             _collectorTargets[featureId] = nil
+            FeatureCoordinator:Release(featureId)
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
@@ -41197,6 +42126,7 @@ local function registerAllFeatures(uiRefs)
         local hum = CharacterUtil.GetHumanoid()
         if not root or not hum or hum.Health <= 0 then
             _collectorTargets[featureId] = nil
+            FeatureCoordinator:Release(featureId)
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
@@ -41205,12 +42135,14 @@ local function registerAllFeatures(uiRefs)
         local now = os.clock()
         local limit = maxDist or math.huge
         local bestEntry, bestPart = nil, nil
+        local skippedUnderwater = false
         local cached = _collectorTargets[featureId]
         if cached and Movement._owner == featureId and (now - cached.scanAt) < 0.9 then
             local cEntry, cPart = cached.entry, cached.part
             local cInst = cEntry and cEntry.Instance
             if cInst and cInst.Parent and cPart and cPart.Parent and now >= (cooldowns[cInst] or 0)
                 and (not extraValidFn or extraValidFn(cEntry))
+                and not isUnderwaterChestBlocked(cEntry, cPart, lootKind)
                 and (cPart.Position - root.Position).Magnitude < limit then
                 bestEntry = cEntry
                 bestPart = cPart
@@ -41220,18 +42152,25 @@ local function registerAllFeatures(uiRefs)
         end
 
         if not bestEntry then
-            local bestDist = limit
+            local bestScore = limit
             for _, entry in ipairs(entries) do
                 local inst = entry.Instance
                 local part = entry.BasePart or (inst and findPrimaryBasePart(inst))
                 if inst and inst.Parent and part and part.Parent then
                     local cdUntil = cooldowns[inst] or 0
                     if now >= cdUntil and (not extraValidFn or extraValidFn(entry)) then
-                        local d = (part.Position - root.Position).Magnitude
-                        if d < bestDist then
-                            bestDist = d
-                            bestEntry = entry
-                            bestPart = part
+                        if isUnderwaterChestBlocked(entry, part, lootKind) then
+                            skippedUnderwater = true
+                        else
+                            local d = (part.Position - root.Position).Magnitude
+                            if d < limit then
+                                local s = scoreCollectCandidate(entry, d, lootKind)
+                                if s < bestScore then
+                                    bestScore = s
+                                    bestEntry = entry
+                                    bestPart = part
+                                end
+                            end
                         end
                     end
                 end
@@ -41243,6 +42182,17 @@ local function registerAllFeatures(uiRefs)
 
         if not bestEntry or not bestPart then
             _collectorTargets[featureId] = nil
+            FeatureCoordinator:Release(featureId)
+            if Movement._owner == featureId then
+                Movement:Cancel()
+            end
+            if skippedUnderwater and (now - _lastUnderwaterGuardAt) >= 45 then
+                _lastUnderwaterGuardAt = now
+                Runtime:Notify("Discovery", "Underwater Safety Guard", "Skipped sunken underwater chest because Diving Mask is not detected.", "Warning", 4)
+            end
+            return false
+        end
+        if not FeatureCoordinator:CanUseMovement(featureId, true) then
             if Movement._owner == featureId then
                 Movement:Cancel()
             end
@@ -41254,6 +42204,7 @@ local function registerAllFeatures(uiRefs)
             ArrivalDist = 6,
             OnArrived = function()
                 _collectorTargets[featureId] = nil
+                FeatureCoordinator:Release(featureId)
                 if not Runtime:IsEnabled(featureId) or not pickedInst.Parent then
                     cooldowns[pickedInst] = os.clock() + 8
                     return
@@ -41277,6 +42228,7 @@ local function registerAllFeatures(uiRefs)
         end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
         _collectorTargets["AutoCollectChests"] = nil
+        FeatureCoordinator:Release("AutoCollectChests")
         if Movement._owner == "AutoCollectChests" then
             Movement:Cancel()
         end
@@ -41303,6 +42255,7 @@ local function registerAllFeatures(uiRefs)
         end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
         _collectorTargets["AutoCollectFruits"] = nil
+        FeatureCoordinator:Release("AutoCollectFruits")
         if Movement._owner == "AutoCollectFruits" then
             Movement:Cancel()
         end
@@ -41316,6 +42269,7 @@ local function registerAllFeatures(uiRefs)
         end, { Priority = Runtime.Priority.NORMAL, MobileMultiplier = 1.35 })
     end, function()
         _collectorTargets["AutoCollectDrops"] = nil
+        FeatureCoordinator:Release("AutoCollectDrops")
         if Movement._owner == "AutoCollectDrops" then
             Movement:Cancel()
         end
@@ -42419,8 +43373,8 @@ local function buildUI()
         Style = "Plain",
     })
     TabHome:Paragraph({
-        Name = "Razen Hub — Vox Seas (Update 0.5 Ready)",
-        Content = "Runtime Discovery & Verified Execution: Only confirmed local interactions, capability-checked executor APIs, and read-only inspectors run automatically. Unverified Quest, Stat, Fruit Storage, and Raid Summon remotes remain safely gated.",
+        Name = "Razen Hub — Vox Seas (Update 1.0 Ready)",
+        Content = "Runtime Discovery & Verified Execution (Update 0.5 / 1.0 • Lv 0-500): Runs Smart Quest Scoring, FeatureCoordinator priority control, Fruit M1 & Update 1.0 combat, Marine Fort / Boss Room / Abyssal Beast tracking, and capability-checked utilities. Unverified Quest, Stat, Fruit Storage, Forge, and Raid Summon remotes remain safely gated.",
         Icon = "shield-check",
     })
 
@@ -42505,11 +43459,13 @@ local function buildUI()
     })
 
     -- ---- AUTO LEVEL TAB (TAB 2) ----
-    TabFarm:Section("Auto Level Foundation (Lv 0-450)")
+    TabFarm:Section("Auto Level Progression (Lv 0-500 • Upd 1.0)")
     local autoLevelStatuses = TabFarm:Statuses({
         { Name = "FSM State", Value = AutoLevelEngine.State, Style = "Badge", Tone = "Warning" },
         { Name = "Stage", Value = "None", Style = "Stat" },
         { Name = "Target Mob", Value = "None", Style = "Stat" },
+        { Name = "Route", Value = State.AutoLevelRouteReason or "Idle", Style = "Stat" },
+        { Name = "Quest", Value = State.QuestStatus or "None", Style = "Stat" },
         { Name = "Verification", Value = AutoLevelEngine.VerificationNote, Style = "Stat" },
     }, { Columns = 2, Header = "Auto Level Status" })
 
@@ -42543,6 +43499,8 @@ local function buildUI()
         setAutoLevelStatus("FSM State", eng.State, tone)
         setAutoLevelStatus("Stage", eng.CurrentStage and (eng.CurrentStage.Island .. " (Lv " .. eng.CurrentStage.MinLevel .. "-" .. eng.CurrentStage.MaxLevel .. ")") or "None")
         setAutoLevelStatus("Target Mob", eng.CurrentMob and eng.CurrentMob.Name or eng.Reason)
+        setAutoLevelStatus("Route", State.AutoLevelRouteReason or "Idle")
+        setAutoLevelStatus("Quest", State.QuestStatus or "None")
         setAutoLevelStatus("Verification", eng.VerificationNote)
         if uiRefs.SetStatus then
             uiRefs.SetStatus("Quest", State.QuestStatus)
@@ -42550,14 +43508,14 @@ local function buildUI()
     end)
 
     TabFarm:Paragraph({
-        Name = "Auto Level Verification Notice",
-        Content = "Foundation tracks Level, Island, ProgressionDB (Lv 0-450), Mob Discovery, and the 15-state FSM. Quest acceptance, Combat remotes, and EXP gain remain unverified; Mob Positioning Preview does NOT perform unverified combat or claim EXP.",
-        Icon = "shield-alert",
+        Name = "Smart Progression & Update 1.0 Scope",
+        Content = "Tracks Lv 0-500 progression up to Nautila, evaluates Quest Giver prompts and active Quest progress (Story / Grinding / Wanted / Auto Repeat), preserves nearly finished quests on level-up, and falls back safely to mob positioning when Quest Givers are unverified.",
+        Icon = "shield-check",
     })
 
     TabFarm:Toggle({
-        Name = "Enable Auto Level (Foundation)",
-        Desc = "Runs the 15-state level progression engine",
+        Name = "Enable Auto Level (Smart Progression)",
+        Desc = "Runs the 15-state smart progression engine (coordinated via FeatureCoordinator)",
         Default = false,
         Flag = "AutoLevel_Enabled",
         Callback = function(v)
@@ -42565,22 +43523,55 @@ local function buildUI()
         end,
     })
     TabFarm:Toggle({
-        Name = "Auto Quest (Verified Only)",
-        Desc = "Blocks safely if Quest Giver schema is unverified",
+        Name = "Smart Stage & Route Scoring",
+        Desc = "Scores islands by level bracket, alive mob density, quest verification, and travel distance",
+        Default = State.AutoLevelSmartQuest,
+        Flag = "AutoLevel_SmartQuest",
+        Callback = function(v) State.AutoLevelSmartQuest = v end,
+    })
+    TabFarm:Dropdown({
+        Name = "Quest Route Mode",
+        Options = { "Smart Score", "Story / Level", "Wanted / Bounty", "Mob-Only Safe" },
+        Default = State.AutoLevelQuestMode,
+        AllowNone = false,
+        Flag = "AutoLevel_QuestMode",
+        Callback = function(v)
+            if v then
+                State.AutoLevelQuestMode = v
+            end
+        end,
+    })
+    TabFarm:Toggle({
+        Name = "Auto Quest (Verified Prompts)",
+        Desc = "Accepts quests via detected Quest Giver prompts/clicks; blocks safely if unverified",
         Default = State.AutoLevelAutoQuest,
         Flag = "AutoLevel_AutoQuest",
         Callback = function(v) State.AutoLevelAutoQuest = v end,
     })
     TabFarm:Toggle({
-        Name = "Mob Positioning Preview (Unverified Combat)",
-        Desc = "Allows safe tween positioning to matching stage mobs without claiming verified combat/EXP",
+        Name = "Auto Repeat Quest (Upd 0.5/1.0)",
+        Desc = "Automatically attempts next/repeat quest cycle after completion when Quest Giver is verified",
+        Default = State.AutoLevelAutoRepeat,
+        Flag = "AutoLevel_AutoRepeat",
+        Callback = function(v) State.AutoLevelAutoRepeat = v end,
+    })
+    TabFarm:Toggle({
+        Name = "Mob Grind Fallback (When Unverified)",
+        Desc = "Allows safe stage-mob farming if Quest Giver prompt/remote is not yet verified",
+        Default = State.AutoLevelQuestFallbackMob,
+        Flag = "AutoLevel_QuestFallbackMob",
+        Callback = function(v) State.AutoLevelQuestFallbackMob = v end,
+    })
+    TabFarm:Toggle({
+        Name = "Mob Positioning Preview",
+        Desc = "Allows manual tween positioning preview to stage mobs without automatic questing",
         Default = State.AutoLevelMobPreview,
         Flag = "AutoLevel_MobPreview",
         Callback = function(v) State.AutoLevelMobPreview = v end,
     })
     TabFarm:Dropdown({
         Name = "Target Priority",
-        Options = { "Nearest", "Lowest HP" },
+        Options = { "Smart Score", "Nearest", "Lowest HP" },
         Default = State.AutoLevelPriority,
         AllowNone = false,
         Flag = "AutoLevel_Priority",
@@ -42602,7 +43593,7 @@ local function buildUI()
     })
     TabFarm:Toggle({
         Name = "Safe Farming Mode",
-        Desc = "Uses elevated approach offset and retreats upward at <=25% HP",
+        Desc = "Uses elevated approach offset and retreats upward when HP drops low (25-35%)",
         Default = State.AutoLevelSafeMode,
         Flag = "AutoLevel_SafeMode",
         Callback = function(v) State.AutoLevelSafeMode = v end,
@@ -42631,7 +43622,7 @@ local function buildUI()
     })
 
     local progTable = TabFarm:Table({
-        Name = "Progression Database (Lv 0-450)",
+        Name = "Progression Database (Lv 0-500 • Upd 1.0)",
         Columns = {
             { Name = "Island", Key = "Island" },
             { Name = "Levels", Key = "Levels", Width = 85 },
@@ -42697,8 +43688,8 @@ local function buildUI()
     TabCombat:Section("Combat Verification Scope")
     TabCombat:Paragraph({
         Name = "Combat Verification Scope",
-        Content = "Verified local combat uses Backpack/Character Tool:Activate(), Humanoid:EquipTool(), optional mouse1click(), and capability-checked keyclick() (Z/X/C/V/F). Speculative Fast Attack and skill RemoteEvents remain unverified and disabled.",
-        Icon = "shield-alert",
+        Content = "Supports Update 1.0 Fruit M1s, Fighting Styles, Swords (Cursed Gauntlets, Wakagan, Iron Maze, Golden Khopesh), and priority skill rotations via verified Tool:Activate(), Humanoid:EquipTool(), mouse1click(), and keyclick() (Z/X/C/V/F). Speculative combat RemoteEvents remain disabled.",
+        Icon = "shield-check",
     })
 
     TabCombat:Section("Live Combat Telemetry")
@@ -42707,16 +43698,22 @@ local function buildUI()
         { Name = "Equipped", Value = "None", Style = "Stat" },
         { Name = "Target", Value = "None", Style = "Stat" },
         { Name = "Skills", Value = Compat.Caps.keyclick and "KeyClick Ready" or "UNAVAILABLE", Style = "Badge", Tone = Compat.Caps.keyclick and "Success" or "Error" },
+        { Name = "Style", Value = State.CombatMode or "Balanced", Style = "Stat" },
+        { Name = "Action", Value = State.CombatActiveAction or "Idle", Style = "Stat" },
     }, { Columns = 2, Header = "Combat State" })
 
     local lastCombatUiSig = nil
+    local lastEquippedName = nil
     CombatEngine:OnStatusChanged(function(ce)
         if Runtime.Destroyed then
             return
         end
         local distPart = ce.ActiveTargetDist and string.format(" (%.0f st)", ce.ActiveTargetDist) or ""
         local targetText = (ce.ActiveTargetName ~= "None") and (ce.ActiveTargetName .. distPart) or "None"
-        local sig = ce.Status .. "|" .. targetText .. "|" .. ce.LastAction
+        local catSuffix = (State.WeaponCategory and State.WeaponCategory ~= "Unknown") and (" [" .. State.WeaponCategory .. "]") or ""
+        local modeText = State.CombatMode or "Balanced"
+        local actionText = State.CombatActiveAction or ce.LastAction or "Idle"
+        local sig = ce.Status .. "|" .. targetText .. "|" .. actionText .. "|" .. modeText .. "|" .. catSuffix
         if sig == lastCombatUiSig then
             return
         end
@@ -42730,6 +43727,15 @@ local function buildUI()
         combatStatuses.Combat:Set(ce.Status)
         combatStatuses.Combat:SetTone(tone)
         combatStatuses.Target:Set(targetText)
+        combatStatuses.Style:Set(modeText)
+        combatStatuses.Action:Set(actionText)
+        local char = CharacterUtil.GetCharacter()
+        local eq = char and char:FindFirstChildOfClass("Tool")
+        local eqLabel = eq and (eq.Name .. catSuffix) or "None"
+        if eqLabel ~= lastEquippedName then
+            lastEquippedName = eqLabel
+            combatStatuses.Equipped:Set(eqLabel)
+        end
     end)
 
     TabCombat:Section("Weapon & Target Configuration")
@@ -42743,7 +43749,6 @@ local function buildUI()
         end,
     })
     local lastWeaponSig = nil
-    local lastEquippedName = nil
     uiRefs.RefreshWeapons = function(notifyUser)
         local names = CombatEngine:GetOwnedWeaponNames()
         local wSig = table.concat(names, "|")
@@ -42757,7 +43762,8 @@ local function buildUI()
         end
         local char = CharacterUtil.GetCharacter()
         local eq = char and char:FindFirstChildOfClass("Tool")
-        local eqName = eq and eq.Name or "None"
+        local catSuffix = (State.WeaponCategory and State.WeaponCategory ~= "Unknown") and (" [" .. State.WeaponCategory .. "]") or ""
+        local eqName = eq and (eq.Name .. catSuffix) or "None"
         if eqName ~= lastEquippedName then
             lastEquippedName = eqName
             combatStatuses.Equipped:Set(eqName)
@@ -42774,14 +43780,34 @@ local function buildUI()
             uiRefs.RefreshWeapons(true)
         end,
     })
+    TabCombat:Dropdown({
+        Name = "Combat Build Mode",
+        Options = { "Balanced", "Fruit Main", "Sword Main", "Fighting Style", "M1 Only" },
+        Default = State.CombatMode,
+        Flag = "Combat_Mode",
+        Callback = function(v)
+            State.CombatMode = v or "Balanced"
+            combatStatuses.Style:Set(State.CombatMode)
+            CombatEngine:SyncWorker()
+        end,
+    })
     TabCombat:Toggle({
         Name = "Auto Equip Selected Weapon",
-        Desc = "Automatically equips selected Backpack Tool on start and respawn",
+        Desc = "Automatically equips preferred Backpack Tool based on Combat Mode",
         Default = State.CombatAutoEquip,
         Flag = "Combat_AutoEquip",
         Callback = function(v)
             State.CombatAutoEquip = v
             Runtime:SetFeature("CombatAutoEquip", v)
+        end,
+    })
+    TabCombat:Toggle({
+        Name = "Prefer Fruit M1 Attacks (Upd 1.0)",
+        Desc = "Enables basic M1 Tool activation even when wielding a Blox Fruit tool",
+        Default = State.CombatPreferFruitM1,
+        Flag = "Combat_PreferFruitM1",
+        Callback = function(v)
+            State.CombatPreferFruitM1 = v
         end,
     })
     TabCombat:Dropdown({
@@ -42850,6 +43876,16 @@ local function buildUI()
             Runtime:SetFeature("CombatAutoSkill", v)
         end,
     })
+    TabCombat:Toggle({
+        Name = "Smart Skill Priority",
+        Desc = "Conserves ultimates (C/V) on low-HP finishers and prioritizes AoE skills in clusters",
+        Default = State.CombatUsePriority,
+        Disabled = not Compat.Caps.keyclick,
+        Flag = "Combat_UsePriority",
+        Callback = function(v)
+            State.CombatUsePriority = v
+        end,
+    })
     TabCombat:Dropdown({
         Name = "Skill Keys",
         Options = { "Z", "X", "C", "V", "F" },
@@ -42860,6 +43896,34 @@ local function buildUI()
         Callback = function(v)
             State.CombatSelectedSkills = type(v) == "table" and v or {}
             CombatEngine:InvalidateSkillCache()
+        end,
+    })
+    TabCombat:Slider({
+        Name = "Skill Save HP Threshold",
+        Desc = "Skips heavy skills (C/V) on non-boss targets below this HP%",
+        Min = 0,
+        Max = 50,
+        Step = 5,
+        Default = State.CombatSkillMinHpPct,
+        Suffix = "%",
+        Disabled = not Compat.Caps.keyclick,
+        Flag = "Combat_SkillMinHpPct",
+        Callback = function(v)
+            State.CombatSkillMinHpPct = v
+        end,
+    })
+    TabCombat:Slider({
+        Name = "AoE Cluster Threshold",
+        Desc = "Mobs within 22 studs needed to trigger AoE skill priority boost",
+        Min = 2,
+        Max = 6,
+        Step = 1,
+        Default = State.CombatAoEClusterThreshold,
+        Suffix = " mobs",
+        Disabled = not Compat.Caps.keyclick,
+        Flag = "Combat_AoEThreshold",
+        Callback = function(v)
+            State.CombatAoEClusterThreshold = v
         end,
     })
     TabCombat:Slider({
@@ -42886,6 +43950,8 @@ local function buildUI()
             BOSS_CATEGORIES.NORMAL,
             BOSS_CATEGORIES.WANTED,
             BOSS_CATEGORIES.WORLD,
+            BOSS_CATEGORIES.EVENT,
+            BOSS_CATEGORIES.ROOM,
             BOSS_CATEGORIES.SUMMON,
         },
         Default = State.BossCategoryFilter,
@@ -42899,7 +43965,7 @@ local function buildUI()
     })
     TabBosses:Dropdown({
         Name = "Target Priority",
-        Options = { "Selected Boss", "Nearest", "Lowest HP", "Highest HP" },
+        Options = { "Best Score", "Selected Boss", "Nearest", "Lowest HP", "Highest HP" },
         Default = State.BossPriority,
         Flag = "Boss_Priority",
         Callback = function(v)
@@ -42924,6 +43990,8 @@ local function buildUI()
         { Name = "Category", Value = "All", Style = "Stat" },
         { Name = "Location", Value = "Unknown", Style = "Stat" },
         { Name = "SpawnState", Value = "Not Spawned", Style = "Stat" },
+        { Name = "Events", Value = "None Active", Style = "Stat" },
+        { Name = "History", Value = "0 Kills", Style = "Stat" },
     }, { Columns = 2, Header = "Active / Selected Boss" })
 
     TabBosses:Status({
@@ -42967,6 +44035,39 @@ local function buildUI()
         Flag = "Boss_SafeMode",
         Callback = function(v)
             State.BossSafeMode = v
+        end,
+    })
+    TabBosses:Toggle({
+        Name = "Track Marine Fort / Event Bosses",
+        Desc = "Includes Marine Fort waves & Commodore Garrick in AutoBoss Best Score targeting",
+        Default = State.BossEventEnabled,
+        Flag = "Boss_EventEnabled",
+        Callback = function(v)
+            State.BossEventEnabled = v
+            if uiRefs.UpdateBossUI then
+                uiRefs.UpdateBossUI(true)
+            end
+        end,
+    })
+    TabBosses:Toggle({
+        Name = "Track Boss Rooms (Giant Automaton)",
+        Desc = "Includes Boss Room encounters such as Giant Automaton when spawned",
+        Default = State.BossRoomEnabled,
+        Flag = "Boss_RoomEnabled",
+        Callback = function(v)
+            State.BossRoomEnabled = v
+            if uiRefs.UpdateBossUI then
+                uiRefs.UpdateBossUI(true)
+            end
+        end,
+    })
+    TabBosses:Toggle({
+        Name = "Carry / Restriction Guard",
+        Desc = "Protects carried chest/cargo items and respects combat/boss-room restrictions during teleports",
+        Default = State.BossRespectRestrictions,
+        Flag = "Boss_RestrictGuard",
+        Callback = function(v)
+            State.BossRespectRestrictions = v
         end,
     })
     TabBosses:Toggle({
@@ -43088,7 +44189,18 @@ local function buildUI()
         local locText = inspectName and BossManager:GetBossLocationText(inspectName, inspectEntry and inspectEntry.Root.Position or nil) or "Unknown"
         local spawnText = inspectName and BossManager:GetSpawnStateText(inspectName) or "None Selected"
         local statusText = BossManager.Status or "Idle"
-        local uiSig = table.concat({ statusText, catText, locText, spawnText }, "|")
+        local evtList = {}
+        if State.MarineFortActive then table.insert(evtList, "Marine Fort") end
+        if State.BossRoomActive then table.insert(evtList, "Boss Room") end
+        if State.AbyssalBeastActive then table.insert(evtList, "Abyssal Beast") end
+        if State.PlayerCarryingItem then table.insert(evtList, "Carrying") end
+        local evtText = #evtList > 0 and table.concat(evtList, ", ") or "None Active"
+        local totalKills = 0
+        for _, rec in pairs(BossManager.History) do
+            totalKills += (rec.Kills or 0)
+        end
+        local killsText = tostring(totalKills) .. " Kills"
+        local uiSig = table.concat({ statusText, catText, locText, spawnText, evtText, killsText }, "|")
         if uiSig ~= lastBossUiSig then
             lastBossUiSig = uiSig
             local tone = "Info"
@@ -43102,6 +44214,8 @@ local function buildUI()
             bossStatuses.Category:Set(catText)
             bossStatuses.Location:Set(locText)
             bossStatuses.SpawnState:Set(spawnText)
+            bossStatuses.Events:Set(evtText)
+            bossStatuses.History:Set(killsText)
         end
 
         if Window.CurrentTab ~= TabBosses then
@@ -43310,7 +44424,7 @@ local function buildUI()
     })
 
     -- ---- TAB 6: FARMING (CHESTS, DROPS & LOOT LOG) ----
-    TabFarming:Section("Collection & Loot Telemetry")
+    TabFarming:Section("Collection & Movement Priority")
     local farmingStatuses = TabFarming:Statuses({
         { Name = "Chests", Value = "0 Tracked", Style = "Stat" },
         { Name = "Drops", Value = "0 Tracked", Style = "Stat" },
@@ -43318,6 +44432,26 @@ local function buildUI()
         { Name = "LootEvents", Value = "0 Logged", Style = "Stat" },
     }, { Columns = 2, Header = "Farming & Collection" })
     local setFarmingStatus = makeStatusSetter(farmingStatuses)
+
+    TabFarming:Dropdown({
+        Name = "Feature Movement Priority",
+        Desc = "Controls FeatureCoordinator movement yield order between Bosses, AutoLevel, and Collectors",
+        Options = { "Boss > Farm > Collect", "Fruit > Boss > Farm", "Collectors Pause Combat" },
+        Default = State.CoordPriorityMode,
+        Flag = "Coord_PriorityMode",
+        Callback = function(v)
+            State.CoordPriorityMode = v or "Boss > Farm > Collect"
+        end,
+    })
+    TabFarming:Toggle({
+        Name = "Underwater / Sunken Safety Guard",
+        Desc = "Skips deep underwater or sunken chests when Diving Mask is not owned",
+        Default = State.UnderwaterSafetyGuard,
+        Flag = "Farming_UnderwaterGuard",
+        Callback = function(v)
+            State.UnderwaterSafetyGuard = v
+        end,
+    })
 
     TabFarming:Section("Chest Discovery & Collection")
     local chestDropdown = TabFarming:Dropdown({
@@ -43588,6 +44722,10 @@ local function buildUI()
             Name = "Tween to Destination",
             Icon = "navigation",
             Callback = function()
+                if State.BossRespectRestrictions ~= false and CharacterUtil.ReadRestrictions().Carrying then
+                    Window:Notify({ Title = "Carry Guard Active", Content = "Carrying chest/cargo — fast travel paused to protect carried item.", Type = "Warning", Duration = 3.5 })
+                    return
+                end
                 local label = State.TPDestination
                 local resolver = label and tpDestResolvers[label]
                 local cf = resolver and resolver() or nil
@@ -43622,6 +44760,10 @@ local function buildUI()
     TabTeleport:Button({
         Name = "Tween to Island",
         Callback = function()
+            if State.BossRespectRestrictions ~= false and CharacterUtil.ReadRestrictions().Carrying then
+                Window:Notify({ Title = "Carry Guard Active", Content = "Finish chest/cargo delivery before tweening across islands.", Type = "Warning", Duration = 3.5 })
+                return
+            end
             for _, isl in ipairs(Discovery.Islands) do
                 if isl.Name == State.SelectedIsland then
                     Runtime:Spawn("ManualTweenIsland", function()
@@ -43645,6 +44787,10 @@ local function buildUI()
     TabTeleport:Button({
         Name = "Tween to NPC",
         Callback = function()
+            if State.BossRespectRestrictions ~= false and CharacterUtil.ReadRestrictions().Carrying then
+                Window:Notify({ Title = "Carry Guard Active", Content = "Carry Restriction Guard active — turn off in Bosses tab to override.", Type = "Warning", Duration = 3.5 })
+                return
+            end
             for _, npc in ipairs(getCombinedNpcs()) do
                 if npc.Name == State.SelectedNpc and npc.Instance and npc.Instance.Parent then
                     local cf = CharacterUtil.GetInstanceCFrame(npc.Instance)
@@ -44075,11 +45221,17 @@ local function buildUI()
         end,
     })
 
-    TabMisc:Section("Update 0.5 Reference & Codes (Read-Only)")
+    TabMisc:Section("Update 1.0 Reference & Codes (Read-Only)")
     TabMisc:Paragraph({
-        Name = "Progression & Mechanics Guide",
-        Content = "Solmar Island NPC Hango gives starter Boat/Tools; Askard at Skull Island (Lv 145+) unlocks Vox Sense [E] & Vox Armor [J]; Harbor Island / Central hub hosts Fruit Dealer & Vox Gacha (2h timer). Code redemption is manual in Game Settings.",
+        Name = "Update 0.5 / 1.0 Progression & Mechanics Guide",
+        Content = "Solmar gives starter Boat/Tools; Pawnbroker's Map unlocks at Lv 100+; Askard (Skull Island Lv 145+) unlocks Vox Sense [E] & Vox Armor [J]; Neruvia / Vox Armor upgrades at Lv 325+; Marine Forts (Commodore Garrick), Boss Rooms (Giant Automaton), Diving Mask / Shipwrecks, Mirror Keepers, and Nautila (Lv 450-500, Storm Fruit & Fruit M1s) expand endgame routes. Code redemption is manual in Game Settings.",
         Icon = "book-open",
+    })
+    TabMisc:Button({
+        Name = "Auto Forge Minigame (Upd 1.0) [UNAVAILABLE]",
+        Icon = "hammer",
+        Disabled = true,
+        Callback = function() end,
     })
     TabMisc:Table({
         Name = "Published Codes Reference",
